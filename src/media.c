@@ -36,6 +36,13 @@ static bool operation_active(void)
     return s_operation == MEDIA_FORMATTING || s_operation == MEDIA_ERASING;
 }
 
+uint16_t media_operation_progress(void)
+{
+    if (!operation_active()) return 0;
+    uint32_t total = storage_edge_bytes((uint64_t)s_operation_capacity * MEDIA_SECTOR_SIZE);
+    return (uint16_t)((uint64_t)s_cleared_bytes * UINT16_MAX / total);
+}
+
 static bool seek_file(FSIZE_t offset)
 {
     return s_file_open && (f_tell(&s_file) == offset || f_lseek(&s_file, offset) == FR_OK);

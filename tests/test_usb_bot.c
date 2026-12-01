@@ -61,6 +61,7 @@ bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
 bool media_format_capacity(uint32_t b) { (void)b; return true; }
 bool media_is_formatted(void) { return false; }
+uint16_t media_operation_progress(void) { return 0; }
 media_operation_t media_operation(void) { return MEDIA_IDLE; }
 bool media_start_operation(media_operation_t op, uint32_t blocks) { (void)op; (void)blocks; return true; }
 void media_step_operation(void) {}

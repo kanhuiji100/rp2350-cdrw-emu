@@ -196,15 +196,21 @@ bool storage_make_disc_dir(void)
 
 static uint8_t s_zero_chunk[4096];
 
+#define EDGE_BYTES (1024u * 1024u)
+
+uint32_t storage_edge_bytes(uint64_t image_bytes)
+{
+    return image_bytes < 2 * EDGE_BYTES ? (uint32_t)image_bytes : 2 * EDGE_BYTES;
+}
+
 storage_clear_result_t storage_clear_edges_step(FIL *file, uint64_t bytes, uint32_t *cleared)
 {
-    const uint32_t edge = 1024u * 1024u;
-    uint32_t total = bytes < 2 * edge ? (uint32_t)bytes : 2 * edge;
+    uint32_t total = storage_edge_bytes(bytes);
     if (!file || !total || *cleared > total) return STORAGE_CLEAR_ERROR;
     if (*cleared == total) return f_sync(file) == FR_OK ? STORAGE_CLEAR_DONE : STORAGE_CLEAR_ERROR;
 
     uint64_t offset = *cleared;
-    if (bytes > total && *cleared >= edge) offset += bytes - total;
+    if (bytes > total && *cleared >= EDGE_BYTES) offset += bytes - total;
     UINT chunk = total - *cleared;
     if (chunk > sizeof(s_zero_chunk)) chunk = sizeof(s_zero_chunk);
     UINT written = 0;

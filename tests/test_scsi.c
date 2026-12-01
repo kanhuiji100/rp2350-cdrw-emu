@@ -34,6 +34,7 @@ bool media_start_operation(media_operation_t op, uint32_t blocks)
     g_media.capacity_lba = blocks ? blocks : g_media.nominal_lba;
     return true;
 }
+uint16_t media_operation_progress(void) { return 0; }
 media_operation_t media_operation(void) { return g_operation; }
 void media_step_operation(void)
 {
@@ -219,7 +220,7 @@ static void test_mode_sense(void)
 {
     reset_media();
     const uint8_t page[36] = {
-        0x2A, 34, 7, 2, 0x40, 0, 0x29, 0,
+        0x2A, 34, 7, 2, 0x50, 0, 0x29, 0, /* multisession + XA Form 1 */
         0x02, 0xC0, 0, 0, 0, 2, 0x02, 0xC0,
         0, 0, 0x02, 0xC0, 0x02, 0xC0, 0, 0,
         0, 0, 0, 0, 0x02, 0xC0, 0, 1, 0, 0, 0x02, 0xC0

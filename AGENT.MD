@@ -22,7 +22,7 @@ bash tests/run.sh
 # Firmware (Pico SDK vendored in third_party/pico-sdk)
 ./tools/build.sh
 # -> build/cdrw_emulator.uf2
-# -> dist/cdrw_emulator_v1.2.1-explorer.2.uf2
+# -> dist/cdrw_emulator_v1.2.1-explorer.3.uf2
 ```
 
 The host tests cover MMC responses, the TinyUSB BOT driver with simulated
@@ -52,7 +52,7 @@ Important files:
 |---|---|
 | `src/scsi.c` | MMC commands, sense, CD-RW profiles/state |
 | `src/media.c` | image state, session boundaries and sidecar persistence |
-| `src/media_meta.h` | little-endian v1/v2 metadata and v3 session-table layout |
+| `src/media_meta.h` | little-endian sidecar layout, including v4 per-track XA flags |
 | `src/usb_cdrom.c` | TinyUSB BOT, write/read pipeline |
 | `src/storage.c` | SD/FatFs image and `.meta` storage |
 | `src/ui.c` | OLED/encoder menus |
@@ -68,8 +68,10 @@ Important files:
    Device Busy during FORMAT and Operational Change / Feature Change when
    READY. A media-only poll (`0x10`) returns class 4. Consume a pending
    event only when its class was requested and the full descriptor fits.
-4. **FORMAT UNIT/BLANK are asynchronous:** TUR reports `2/04/04` during
-   format and `2/04/07` during erase, then READY.
+4. **FORMAT UNIT/BLANK:** IMMED requests start a real background SD operation.
+   TUR reports `2/04/04` or `2/04/07` while the image edges are cleared. READY
+   and the Feature Change event follow image and sidecar sync. A failed or
+   interrupted operation requires a new format or erase. Non-IMMED waits for I/O.
 5. **Disc Information:** blank 36 bytes; complete 34 bytes, `0x1E`,
    bytes 12–15 `00 02 99 00`.
 6. **TOC:** recorded sequential Mode-1 tracks use `0x14`. Format 1 indexes
@@ -80,15 +82,16 @@ Important files:
    `B1/02` and 32 sectors per packet, including after a write or reload.
 8. **CLOSE TRACK/SESSION** function 2 defaults to an appendable close. An
    explicit TAO/SAO write page selects the multisession policy. Function 3 finalizes.
-9. Metadata v1/v2 remains readable as a single-track layout. Version 3
-   records the start LBA of each track when a second session is created.
+9. Metadata v1/v2 represents a single-track layout. V3 records track starts.
+   V4 records XA Form 1 alongside track starts. Older layouts default to
+   Mode 1. Keep track information and Full TOC A0 consistent after reload.
 10. Do not commit `build/`, `build-host/`, `discs/`, captures or firmware
     signing secrets. Release UF2 artifacts may be force-added intentionally.
 
 ## Current known issue (P0)
 
-Windows Explorer has burned and read back the first Mastered session on the
-previous candidate. Mastered append and Live File System need hardware validation. The `README.md` Windows section has
+Windows Explorer has appended a second Mastered session and read its new file
+back after reinsertion on explorer.2. Live File System still needs hardware validation. The `README.md` Windows section has
 acceptance steps. `tests/run.sh` exercises the transport, MMC responses and
 image state transitions. Earlier hardware results and the outstanding capture
 requests are recorded in `docs/verification.md` and `TODO.MD`.

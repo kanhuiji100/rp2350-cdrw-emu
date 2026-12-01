@@ -176,12 +176,19 @@ static void test_packet_media(void)
     assert(media_operation() == MEDIA_FORMATTING && !media_can_write(0, 1));
     assert(scsi_in_command(tur, NULL, 0) < 0 && scsi_get_sense()->ascq == 0x04);
     assert(!media_eject() && !media_reload());
+    uint8_t sense[18];
+    const uint8_t request_sense[SCSI_CDB_MAX] = {0x03, [4] = 18};
+    assert(scsi_in_command(request_sense, sense, sizeof(sense)) == 18);
+    assert(sense[2] == 2 && sense[13] == 4 && sense[15] == 0x80 && util_be16(sense + 16) == 0);
     scsi_task(); /* one real SD chunk, USB can service the next poll */
+    assert(scsi_in_command(request_sense, sense, sizeof(sense)) == 18);
+    assert(sense[2] == 2 && sense[13] == 4 && sense[15] == 0x80 && util_be16(sense + 16) > 0);
     assert(media_operation() == MEDIA_FORMATTING && !media_get()->formatted);
     assert(!write_blocks(32, packet, PACKET) && scsi_get_sense()->key == 2);
     assert(scsi_in_command(blank, NULL, 0) < 0 && scsi_get_sense()->ascq == 0x04);
     for (int i = 0; i < 1024 && media_operation() == MEDIA_FORMATTING; i++) scsi_task();
     assert(media_operation() == MEDIA_IDLE && scsi_in_command(tur, NULL, 0) == 0);
+    assert(scsi_in_command(request_sense, sense, sizeof(sense)) == 18 && !sense[2] && !sense[15]);
     check_formatted(0);
     assert(media_reload());
     check_formatted(0);

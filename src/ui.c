@@ -106,6 +106,12 @@ static void draw_header(const char *title)
 static const char *status_short(const media_status_t *m)
 {
     if (!m->present) return "NO DISC";
+    switch (media_operation()) {
+    case MEDIA_FORMATTING: return "FORMATTING";
+    case MEDIA_ERASING: return "ERASING";
+    case MEDIA_FORMAT_ERROR: return "FORMAT ERR";
+    case MEDIA_IDLE: break;
+    }
     if (m->kind == MEDIA_KIND_ISO) return "READ ONLY";
     if (m->write_protected) return "PROTECTED";
     if (m->blank) return "BLANK";

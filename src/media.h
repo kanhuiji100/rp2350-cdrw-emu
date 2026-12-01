@@ -80,6 +80,7 @@ typedef enum {
     MEDIA_FORMAT_ERROR,
 } media_operation_t;
 media_operation_t media_operation(void);
+uint16_t media_operation_progress(void); /* MMC fixed-format sense, scale 0..65535 */
 bool media_start_operation(media_operation_t op, uint32_t blocks);
 /* Advance one storage step. A failed operation can be retried or ejected. */
 void media_step_operation(void);

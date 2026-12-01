@@ -15,8 +15,10 @@ For high-capacity DVD/BD and USB 2.0 performance, use
       recovery with host tests. Verify the same ordering with USBPcap on hardware.
 - [x] Explorer on `1.2.1-explorer.1`: recognize a blank 700 MiB image,
       burn a first Mastered session and read its filesystem after reinsertion.
-- [ ] On `1.2.1-explorer.2`, append a new file with Explorer's Mastered wizard,
-      reload and verify both files. Capture the append attempt if it fails.
+- [x] On `1.2.1-explorer.2`, append a second Mastered session and read its new
+      file after reinsertion. The second session retained the first file's extent.
+- [ ] On `1.2.1-explorer.3`, time a Live File System format through the first
+      UDF write and verify a modified file after reinserting the image.
 
 ## P1 — Hardware validation of v1.2.0
 

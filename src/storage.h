@@ -54,6 +54,7 @@ typedef enum {
     STORAGE_CLEAR_DONE,
     STORAGE_CLEAR_ERROR,
 } storage_clear_result_t;
+uint32_t storage_edge_bytes(uint64_t image_bytes);
 /* Start cleared at zero. Each call writes at most one chunk; DONE includes f_sync. */
 storage_clear_result_t storage_clear_edges_step(FIL *file, uint64_t bytes, uint32_t *cleared);
 bool storage_zero_file_edges(FIL *f, uint64_t bytes);

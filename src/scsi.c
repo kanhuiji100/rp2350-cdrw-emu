@@ -147,14 +147,16 @@ static bool begin_command(uint8_t opcode)
     }
     /* Capability and event polling remain available during an immediate
        operation. Hold media I/O and tray changes until the sidecar is durable. */
-    if (!ua_exempt && opcode != OP_PREVENT_ALLOW) {
+    if (opcode != OP_INQUIRY && opcode != OP_GET_CONFIGURATION && opcode != OP_GET_EVENT_STATUS) {
         media_operation_t op = media_operation();
         if (op == MEDIA_FORMATTING || op == MEDIA_ERASING) {
             scsi_set_sense(SENSE_NOT_READY, 0x04, op == MEDIA_FORMATTING ? 0x04 : 0x07);
             return false;
         }
-        if (op == MEDIA_FORMAT_ERROR && opcode != 0x04 && opcode != OP_BLANK &&
-            opcode != OP_READ_FORMAT_CAPACITIES && opcode != OP_START_STOP_UNIT) {
+        /* Leave the discovery and setup commands for a repair format available. */
+        if (op == MEDIA_FORMAT_ERROR && !ua_exempt && opcode != 0x04 && opcode != OP_BLANK &&
+            opcode != OP_READ_FORMAT_CAPACITIES && opcode != OP_START_STOP_UNIT &&
+            opcode != OP_MODE_SELECT_6 && opcode != OP_MODE_SELECT_10 && opcode != OP_PREVENT_ALLOW) {
             scsi_set_sense(SENSE_MEDIUM_ERROR, 0x31, 0x00); /* medium format corrupted */
             return false;
         }
@@ -1171,18 +1173,31 @@ static int32_t read_format_capacities(uint8_t *buf)
     return 28;
 }
 
-static int32_t request_sense(uint8_t *buf)
+static int32_t request_sense(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
 {
-    memset(buf, 0, 18);
-    buf[0] = 0x70;
-    buf[2] = s_scsi.sense_valid ? (s_scsi.sense.key & 0x0F) : 0;
-    buf[7] = 10;
-    buf[12] = s_scsi.sense_valid ? s_scsi.sense.asc : 0;
-    buf[13] = s_scsi.sense_valid ? s_scsi.sense.ascq : 0;
+    uint8_t response[18] = {0x70, [7] = 10};
+    media_operation_t op = media_operation();
+    scsi_sense_t sense = s_scsi.sense_valid ? s_scsi.sense : (scsi_sense_t){0};
+    bool prior_busy = sense.key == SENSE_NOT_READY && sense.asc == 0x04;
+    if (!s_scsi.sense_valid || prior_busy) {
+        if (op == MEDIA_FORMATTING || op == MEDIA_ERASING) {
+            sense = (scsi_sense_t){SENSE_NOT_READY, 0x04, op == MEDIA_FORMATTING ? 0x04 : 0x07};
+            response[15] = 0x80; /* SKSV and progress, including direct REQUEST SENSE polling */
+            util_put_be16(response + 16, media_operation_progress());
+        } else if (op == MEDIA_FORMAT_ERROR) {
+            sense = (scsi_sense_t){SENSE_MEDIUM_ERROR, 0x31, 0};
+        }
+    }
+    response[2] = sense.key;
+    response[12] = sense.asc;
+    response[13] = sense.ascq;
     s_scsi.sense_valid = false;
-    s_scsi.ua_pending = false;
     memset(&s_scsi.sense, 0, sizeof(s_scsi.sense));
-    return 18;
+    uint32_t n = cdb[4];
+    if (n > sizeof(response)) n = sizeof(response);
+    if (n > cap) n = cap;
+    if (n) memcpy(buf, response, n);
+    return (int32_t)n;
 }
 
 /* IMMED acknowledges acceptance. Completion and the Feature Change event
@@ -1351,7 +1366,7 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         if (require_media() < 0) return -1;
         return 0;
     case OP_REQUEST_SENSE:
-        return request_sense(buf);
+        return request_sense(cdb, buf, cap);
     case OP_INQUIRY:
         return inquiry(cdb, buf, cap);
     case OP_MODE_SENSE_6:
