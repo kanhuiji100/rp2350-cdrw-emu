@@ -22,7 +22,7 @@ bash tests/run.sh
 # Firmware (Pico SDK vendored in third_party/pico-sdk)
 ./tools/build.sh
 # -> build/cdrw_emulator.uf2
-# -> dist/cdrw_emulator_v1.2.1-explorer.1.uf2
+# -> dist/cdrw_emulator_v1.2.1-explorer.2.uf2
 ```
 
 The host tests cover MMC responses, the TinyUSB BOT driver with simulated
@@ -51,8 +51,8 @@ Important files:
 | File | Responsibility |
 |---|---|
 | `src/scsi.c` | MMC commands, sense, CD-RW profiles/state |
-| `src/media.c` | image open/blank/format/write/close, meta v2 |
-| `src/media_meta.h` | 48-byte little-endian metadata |
+| `src/media.c` | image state, session boundaries and sidecar persistence |
+| `src/media_meta.h` | little-endian v1/v2 metadata and v3 session-table layout |
 | `src/usb_cdrom.c` | TinyUSB BOT, write/read pipeline |
 | `src/storage.c` | SD/FatFs image and `.meta` storage |
 | `src/ui.c` | OLED/encoder menus |
@@ -72,22 +72,23 @@ Important files:
    format and `2/04/07` during erase, then READY.
 5. **Disc Information:** blank 36 bytes; complete 34 bytes, `0x1E`,
    bytes 12–15 `00 02 99 00`.
-6. **TOC:** CD-RW control `0x15`; format 0 lead-out `359336`, format 2
-   lead-out `359848`. Do not synthesize a TOC before UDF data exists.
+6. **TOC:** recorded sequential Mode-1 tracks use `0x14`. Format 1 indexes
+   the last closed session. Fixed-packet tracks retain `0x15` and their
+   established lead-outs after data has been written.
 7. **Track:** blank 48 bytes, flags `4F/01`, NWA at offset 12 and free
    blocks at 16. A formatted fixed-packet track returns 36 bytes, flags
    `B1/02` and 32 sectors per packet, including after a write or reload.
-8. **CLOSE TRACK/SESSION:** function 2 closes without finalizing;
-   function 3 finalizes. This is required by ImgBurn multi-session.
-9. Meta is **version 2** with `FORMATTED` flag; the loader still accepts
-   v1 sidecars. `tools/cdrw.py` writes v2.
+8. **CLOSE TRACK/SESSION** function 2 defaults to an appendable close. An
+   explicit TAO/SAO write page selects the multisession policy. Function 3 finalizes.
+9. Metadata v1/v2 remains readable as a single-track layout. Version 3
+   records the start LBA of each track when a second session is created.
 10. Do not commit `build/`, `build-host/`, `discs/`, captures or firmware
     signing secrets. Release UF2 artifacts may be force-added intentionally.
 
 ## Current known issue (P0)
 
-Windows Explorer Mastered and Live File System both need RP2350 hardware
-validation on the current candidate. The `README.md` Windows section has
+Windows Explorer has burned and read back the first Mastered session on the
+previous candidate. Mastered append and Live File System need hardware validation. The `README.md` Windows section has
 acceptance steps. `tests/run.sh` exercises the transport, MMC responses and
 image state transitions. Earlier hardware results and the outstanding capture
 requests are recorded in `docs/verification.md` and `TODO.MD`.

@@ -8,6 +8,7 @@
 
 static media_status_t g_media;
 static bool g_formatting;
+static bool g_finalize;
 
 const media_status_t *media_get(void) { return &g_media; }
 bool media_is_present(void) { return g_media.present; }
@@ -28,13 +29,14 @@ bool media_format_capacity(uint32_t blocks)
 {
     g_media.capacity_lba = blocks ? blocks : g_media.nominal_lba;
     g_media.blank = false;
+    g_media.session_count = 1;
     g_media.formatted = g_media.complete = g_formatting = true;
     return true;
 }
 bool media_is_formatted(void) { return false; }
 bool media_is_formatting(void) { return g_formatting; }
 bool media_is_erasing(void) { return false; }
-bool media_close_session(bool f) { (void)f; return true; }
+bool media_close_session(bool f) { g_finalize = f; return true; }
 bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
 bool media_sync(void) { return true; }
 bool media_save_meta(void) { return true; }
@@ -108,6 +110,7 @@ static void test_capacity_and_config(void)
     g_media.write_protected = true;
     g_media.blank = false;
     g_media.complete = true;
+    g_media.session_count = 1;
     g_media.data_lba = 1000;
     n = scsi_in_command(cdb, buf, sizeof(buf));
     assert(n > 40);
@@ -128,6 +131,7 @@ static void test_disc_and_toc(void)
 
     g_media.blank = false;
     g_media.complete = true;
+    g_media.session_count = 1;
     g_media.data_lba = 100;
     n = scsi_in_command(cdb, buf, sizeof(buf));
     assert((buf[2] & 0x03) == 2);       /* complete */
@@ -135,6 +139,7 @@ static void test_disc_and_toc(void)
 
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = 0x43;
+    cdb[8] = 255;
     cdb[2] = 0; /* format 0, LBA */
     cdb[6] = 0;
     n = scsi_in_command(cdb, buf, sizeof(buf));
@@ -184,6 +189,7 @@ static void test_track_info(void)
     g_media.data_lba = 120;
     g_media.nwa = 120;
     g_media.session_open = true;
+    g_media.session_count = 1;
     uint8_t cdb[16] = {0x52, 0, 0, 0, 0, 0, 0, 0, 36, 0};
     uint8_t buf[512];
     int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
@@ -407,7 +413,7 @@ static void test_format_to_packet_write(void)
     assert(scsi_in_command(disc, buf, sizeof(buf)) == 34 && buf[2] == 0x1E);
     uint8_t structure[16] = {0xAD};
     assert(scsi_in_command(structure, buf, sizeof(buf)) < 0 && scsi_get_sense()->asc == 0x24);
-    uint8_t toc[16] = {0x43};
+    uint8_t toc[16] = {0x43, [8] = 48};
     assert(scsi_in_command(toc, buf, sizeof(buf)) < 0);
     for (int i = 0; i < 2; i++) {
         track[1] = i; /* LBA and track-number queries agree */
@@ -430,6 +436,95 @@ static void test_format_to_packet_write(void)
     assert(scsi_read_params(read, &lba, &blocks) && lba == 0xFFFFFFFE);
 }
 
+/* Post-insertion CDBs from the 726-sector Mastered session. */
+static void test_appendable_disc_queries(void)
+{
+    reset_media();
+    g_media.blank = false;
+    g_media.session_count = 1;
+    g_media.data_lba = g_media.nwa = 726;
+    uint8_t buf[256];
+    uint8_t disc[16] = {0x51, [7] = 1};
+    assert(scsi_in_command(disc, buf, sizeof(buf)) == 34);
+    assert(util_be16(buf) == 32 && buf[2] == 0x11);
+    assert(buf[3] == 1 && buf[4] == 2 && buf[5] == 2 && buf[6] == 2);
+    assert(util_be32(buf + 16) != UINT32_MAX && util_be32(buf + 20) != UINT32_MAX);
+    uint8_t cap[16] = {0x25};
+    assert(scsi_in_command(cap, buf, sizeof(buf)) == 8 && util_be32(buf) == 725);
+    uint8_t mode[16] = {0x5A, 0, 0x2A, [8] = 64};
+    assert(scsi_in_command(mode, buf, sizeof(buf)) > 12 && (buf[12] & 0x40));
+    uint8_t track[16] = {0x52, 1, 0, 0, 0, 1, 0, 0, 36};
+    assert(scsi_in_command(track, buf, sizeof(buf)) == 36);
+    assert(buf[2] == 1 && buf[3] == 1 && buf[7] == 2);
+    assert(util_be32(buf + 16) == 0 && util_be32(buf + 24) == 726 && util_be32(buf + 28) == 725);
+    for (int i = 0; i < 4; i++) {
+        const uint8_t type[] = {1, 1, 2, 0};
+        const uint32_t selector[] = {2, 0xFF, 2, 726};
+        track[1] = type[i];
+        util_put_be32(track + 2, selector[i]);
+        assert(scsi_in_command(track, buf, sizeof(buf)) == 36);
+        assert(buf[2] == 2 && buf[3] == 2 && buf[7] == 1);
+        assert(util_be32(buf + 8) == 726 && util_be32(buf + 12) == 726);
+        assert(util_be32(buf + 16) == 357674 && (buf[6] & 0x40));
+    }
+    uint8_t toc[16] = {0x43, [8] = sizeof(buf) - 1};
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 20);
+    assert(buf[3] == 1 && buf[5] == 0x14 && buf[14] == 0xAA && util_be32(buf + 16) == 726);
+    g_media.session_count = 2;
+    g_media.session_starts[1] = g_media.track_start = 726;
+    g_media.data_lba = g_media.nwa = 926;
+    toc[2] = 1;
+    g_media.session_open = true;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 12 && buf[6] == 1);
+    assert(util_be32(buf + 8) == 0); /* open session 2 is not importable yet */
+    g_media.session_open = false;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 12 && buf[6] == 2);
+    assert(util_be32(buf + 8) == 726);
+    toc[2] = 0; toc[6] = 2;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 20 && buf[6] == 2);
+    assert(util_be32(buf + 8) == 726 && util_be32(buf + 16) == 926);
+    toc[2] = 2; toc[6] = 0;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 125);
+    assert(buf[2] == 1 && buf[3] == 2);
+    const uint8_t *b0 = buf + 4 + 4 * 11;
+    assert(b0[0] == 1 && b0[1] == 0x54 && b0[2] == 0 && b0[3] == 0xB0);
+    assert(b0[4] == 0 && b0[5] == 11 && b0[6] == 51);
+    assert(b0[11 + 3] == 0xC0);
+    assert(buf[4 + 6 * 11] == 2 && buf[4 + 6 * 11 + 8] == 2);
+    toc[6] = 2;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 59);
+    assert(buf[4] == 2 && buf[4 + 3 * 11 + 3] == 2);
+    /* All 99 sessions fit a two-byte length even if only a header was requested. */
+    g_media.session_count = MEDIA_MAX_SESSIONS;
+    for (uint8_t i = 1; i < MEDIA_MAX_SESSIONS; i++) g_media.session_starts[i] = 10 * i;
+    g_media.nwa = g_media.data_lba = 990;
+    toc[6] = 0; toc[8] = 4;
+    memset(buf, 0xAB, sizeof(buf));
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 4 && buf[4] == 0xAB);
+    assert(buf[3] == 99 && util_be16(buf) == 2 + 99 * 5 * 11);
+}
+
+static void test_selected_multisession_close(void)
+{
+    reset_media();
+    g_media.blank = false;
+    g_media.session_open = true;
+    g_media.session_count = 1;
+    g_media.data_lba = g_media.nwa = 726;
+    uint8_t close[16] = {0x5B, 0, 2};
+    uint8_t select[16] = {0x55, 0x10, [8] = 60};
+    uint8_t page[60] = {[8] = 5, [9] = 50, [10] = 1, [12] = 8};
+    assert(scsi_in_command(close, NULL, 0) == 0 && !g_finalize);
+    page[11] = 0xC4;
+    assert(scsi_out_command(select, page, sizeof(page)) == 0);
+    assert(scsi_in_command(close, NULL, 0) == 0 && !g_finalize);
+    page[11] = 0x04;
+    assert(scsi_out_command(select, page, sizeof(page)) == 0);
+    assert(scsi_in_command(close, NULL, 0) == 0 && g_finalize);
+    g_media.session_open = false;
+    assert(scsi_in_command(close, NULL, 0) == 0 && !g_finalize);
+}
+
 int main(void)
 {
     scsi_init();
@@ -445,6 +540,8 @@ int main(void)
     test_config_requests();
     test_write_page_roundtrip();
     test_format_to_packet_write();
+    test_appendable_disc_queries();
+    test_selected_multisession_close();
     puts("scsi tests: all passed");
     return 0;
 }

@@ -88,52 +88,68 @@ static bool read_iso_label(uint32_t at_lba, char out[MEDIA_LABEL_MAX])
     return true;
 }
 
-static bool load_meta(void)
+#define META_PREFIX_SIZE offsetof(cdrw_meta_t, crc)
+#define META_MAX_SIZE (sizeof(cdrw_meta_t) + MEDIA_MAX_SESSIONS * sizeof(uint32_t))
+_Static_assert(sizeof(cdrw_meta_t) == CDRW_META_SIZE, "legacy sidecar size");
+_Static_assert(META_MAX_SIZE <= 512, "sidecar must fit in one FAT sector");
+
+static bool decode_meta(size_t size)
 {
-    char path[MEDIA_PATH_MAX + 8];
-    meta_path_for(s_status.path, path, sizeof(path));
-    FIL f;
-    if (f_open(&f, path, FA_READ) != FR_OK) {
-        return false;
-    }
     cdrw_meta_t meta;
-    UINT br = 0;
-    FRESULT fr = f_read(&f, &meta, sizeof(meta), &br);
-    f_close(&f);
-    if (fr != FR_OK || br != sizeof(meta)) {
-        return false;
-    }
+    memcpy(&meta, s_scratch, META_PREFIX_SIZE);
+    memcpy(&meta.crc, s_scratch + size - sizeof(meta.crc), sizeof(meta.crc));
     if (memcmp(meta.magic, CDRW_META_MAGIC, 8) != 0 ||
-        (meta.version != 1u && meta.version != CDRW_META_VERSION) ||
-        meta.crc != util_crc32(&meta, offsetof(cdrw_meta_t, crc))) {
+        meta.crc != util_crc32(s_scratch, size - sizeof(meta.crc)) ||
+        !meta.capacity_lba || meta.capacity_lba > MAX_REASONABLE_LBA ||
+        meta.capacity_lba > s_status.nominal_lba) {
         return false;
     }
-    if (meta.capacity_lba == 0 || meta.capacity_lba > MAX_REASONABLE_LBA) {
+
+    if (meta.version == CDRW_META_VERSION_SESSIONS) {
+        uint32_t count = meta.reserved[0];
+        if (count < 2 || count > MEDIA_MAX_SESSIONS ||
+            size != sizeof(meta) + count * sizeof(uint32_t) ||
+            (meta.flags & (CDRW_META_FLAG_BLANK | CDRW_META_FLAG_FORMATTED)) ||
+            ((meta.flags & CDRW_META_FLAG_COMPLETE) && (meta.flags & CDRW_META_FLAG_SESSION_OPEN)) ||
+            meta.data_lba > meta.capacity_lba || meta.nwa != meta.data_lba ||
+            meta.track_start >= meta.capacity_lba || meta.track_start > meta.data_lba ||
+            (meta.track_start == meta.data_lba && !(meta.flags & CDRW_META_FLAG_SESSION_OPEN))) {
+            return false;
+        }
+        memcpy(s_status.session_starts, s_scratch + META_PREFIX_SIZE, count * sizeof(uint32_t));
+        for (uint32_t i = 1; i < count; ++i) {
+            if (s_status.session_starts[i] <= s_status.session_starts[i - 1]) return false;
+        }
+        if (s_status.session_starts[count - 1] != meta.track_start) return false;
+        s_status.session_count = (uint8_t)count;
+    } else if ((meta.version != 1u && meta.version != CDRW_META_VERSION) || size != sizeof(meta)) {
         return false;
     }
+
     s_status.capacity_lba = meta.capacity_lba;
     s_status.blank = (meta.flags & CDRW_META_FLAG_BLANK) != 0;
     s_status.formatted = (meta.flags & CDRW_META_FLAG_FORMATTED) != 0;
     s_status.complete = (meta.flags & CDRW_META_FLAG_COMPLETE) != 0 && !s_status.blank;
-    s_status.session_open = (meta.flags & CDRW_META_FLAG_SESSION_OPEN) != 0;
+    s_status.session_open = (meta.flags & CDRW_META_FLAG_SESSION_OPEN) != 0 &&
+                            !s_status.blank && !s_status.complete;
     s_status.write_protected = (meta.flags & CDRW_META_FLAG_WRITE_PROTECTED) != 0;
-    s_status.data_lba = meta.data_lba;
-    s_status.nwa = meta.nwa;
+    s_status.data_lba = meta.data_lba < meta.capacity_lba ? meta.data_lba : meta.capacity_lba;
     s_status.track_start = meta.track_start;
-    if (s_status.data_lba > s_status.capacity_lba) {
-        s_status.data_lba = s_status.capacity_lba;
-    }
-    if (s_status.nwa > s_status.capacity_lba) {
-        s_status.nwa = s_status.capacity_lba;
-    }
-    if (s_status.track_start > s_status.capacity_lba) {
-        s_status.track_start = 0;
-    }
     if (s_status.blank) {
         s_status.data_lba = 0;
-        s_status.nwa = 0;
         s_status.track_start = 0;
     }
+    if (s_status.complete && !s_status.formatted && !s_status.data_lba) {
+        /* Older finalized sidecars could omit the recorded extent. */
+        s_status.data_lba = s_status.capacity_lba;
+    }
+    if (s_status.formatted || (meta.version != CDRW_META_VERSION_SESSIONS &&
+                               s_status.track_start >= s_status.data_lba)) {
+        s_status.track_start = 0;
+    }
+    /* Sequential images have no physical inter-session gaps. In particular,
+       an old NWA of zero on a recorded disc must never reopen sector zero. */
+    s_status.nwa = s_status.data_lba;
     /* Older firmware opened a sequential session on the first packet write. */
     if (s_status.formatted && (s_status.blank || !s_status.complete || s_status.session_open)) {
         s_status.blank = false;
@@ -141,11 +157,34 @@ static bool load_meta(void)
         s_status.session_open = false;
         s_meta_dirty = true;
     }
-    if (s_status.blank && s_status.nominal_lba && s_status.capacity_lba != s_status.nominal_lba) {
+    if (!s_status.formatted && !s_status.data_lba && !s_status.session_open) {
+        s_status.blank = true; /* Includes a legacy disc closed before its first WRITE. */
+        s_status.complete = false;
+    }
+    if (s_status.blank && s_status.capacity_lba != s_status.nominal_lba) {
         s_status.capacity_lba = s_status.nominal_lba;
         s_meta_dirty = true;
     }
     return true;
+}
+
+static FRESULT load_meta(void)
+{
+    char path[MEDIA_PATH_MAX + 8];
+    meta_path_for(s_status.path, path, sizeof(path));
+    FIL f;
+    FRESULT fr = f_open(&f, path, FA_READ);
+    if (fr != FR_OK) return fr;
+    FSIZE_t size = f_size(&f);
+    UINT br = 0;
+    if (size < sizeof(cdrw_meta_t) || size > META_MAX_SIZE) {
+        fr = FR_INVALID_OBJECT;
+    } else {
+        fr = f_read(&f, s_scratch, (UINT)size, &br);
+        if (fr == FR_OK && (br != size || !decode_meta(size))) fr = FR_INVALID_OBJECT;
+    }
+    FRESULT close_result = f_close(&f);
+    return fr == FR_OK ? close_result : fr;
 }
 
 static bool infer_cdrw_state(void)
@@ -252,7 +291,7 @@ bool media_is_present(void)
     return s_status.present;
 }
 
-bool media_load(const char *path)
+static bool load_image(const char *path, bool new_blank)
 {
     if (!path || !path[0]) {
         return false;
@@ -269,11 +308,11 @@ bool media_load(const char *path)
     close_file();
     s_meta_dirty = false;
 
-    media_status_t old = s_status;
+    uint32_t generation = s_status.generation + 1;
     memset(&s_status, 0, sizeof(s_status));
     util_safe_copy(s_status.path, sizeof(s_status.path), path);
     set_name_from_path(path);
-    s_status.generation = old.generation + 1;
+    s_status.generation = generation;
     s_status.kind = is_iso ? MEDIA_KIND_ISO : MEDIA_KIND_CDRW;
     s_status.writable = is_cdrw;
     s_status.write_protected = false;
@@ -299,6 +338,7 @@ bool media_load(const char *path)
         s_status.blank = false;
         s_status.nwa = sectors;
         s_status.write_protected = true;
+        s_status.session_count = 1;
         if (!read_iso_label(16, s_status.label)) {
             util_safe_copy(s_status.label, sizeof(s_status.label), s_status.name);
         }
@@ -308,40 +348,42 @@ bool media_load(const char *path)
         return true;
     }
 
-    bool have_meta = load_meta();
-    if (!have_meta) {
-        if (s_status.capacity_lba == 0) {
-            close_file();
-            memset(&s_status, 0, sizeof(s_status));
-            return false;
-        }
+    fr = new_blank ? FR_NO_FILE : load_meta();
+    if (!sectors || (fr != FR_OK && fr != FR_NO_FILE)) {
+        LOGF("media: unusable image or sidecar %s FR=%d", path, (int)fr);
+        close_file();
+        memset(&s_status, 0, sizeof(s_status));
+        return false;
+    }
+    if (new_blank) {
+        s_status.blank = true;
+        s_status.data_lba = 0;
+        s_meta_dirty = true;
+    } else if (fr == FR_NO_FILE) {
         infer_cdrw_state();
         s_meta_dirty = true;
     }
-
-    if (s_status.capacity_lba == 0) {
-        s_status.capacity_lba = sectors ? sectors : DEFAULT_CAPACITY_LBA;
-    }
-    if (s_status.data_lba > s_status.capacity_lba) {
-        s_status.data_lba = s_status.capacity_lba;
-    }
-    if (!s_status.formatted && s_status.complete && s_status.data_lba == 0) {
-        s_status.data_lba = s_status.capacity_lba;
-    }
-    if (s_status.nwa == 0 && !s_status.blank) {
-        s_status.nwa = s_status.data_lba;
+    if (!s_status.blank && !s_status.session_count) {
+        s_status.session_count = 1;
+        s_status.session_starts[0] = s_status.track_start;
     }
     s_status.present = true;
-    s_status.session_open = s_status.session_open && !s_status.blank && !s_status.complete;
 
-    if (s_meta_dirty) {
-        media_save_meta();
+    if (s_meta_dirty && !media_save_meta()) {
+        close_file();
+        memset(&s_status, 0, sizeof(s_status));
+        return false;
     }
     LOGF("media: CD-RW %s cap=%lu data=%lu nwa=%lu meta=%s",
          s_status.blank ? "BLANK" : (s_status.complete ? "READY" : "INCOMPLETE"),
          (unsigned long)s_status.capacity_lba, (unsigned long)s_status.data_lba,
-         (unsigned long)s_status.nwa, have_meta ? "yes" : "inferred");
+         (unsigned long)s_status.nwa, fr == FR_OK ? "yes" : "new");
     return true;
+}
+
+bool media_load(const char *path)
+{
+    return load_image(path, false);
 }
 
 bool media_reload(void)
@@ -372,9 +414,6 @@ static bool meta_write_for_current(void)
         return false;
     }
     meta_path_for(s_status.path, path, sizeof(path));
-    if (strlen(path) >= sizeof(path)) {
-        return false;
-    }
 
     cdrw_meta_t meta;
     memset(&meta, 0, sizeof(meta));
@@ -390,19 +429,28 @@ static bool meta_write_for_current(void)
     meta.data_lba = s_status.data_lba;
     meta.nwa = s_status.nwa;
     meta.track_start = s_status.track_start;
-    meta.crc = util_crc32(&meta, offsetof(cdrw_meta_t, crc));
+    size_t table_size = 0;
+    if (s_status.session_count > 1) {
+        meta.version = CDRW_META_VERSION_SESSIONS;
+        meta.reserved[0] = s_status.session_count;
+        table_size = s_status.session_count * sizeof(uint32_t);
+        memcpy(s_scratch + META_PREFIX_SIZE, s_status.session_starts, table_size);
+    }
+    memcpy(s_scratch, &meta, META_PREFIX_SIZE);
+    size_t crc_offset = META_PREFIX_SIZE + table_size;
+    meta.crc = util_crc32(s_scratch, crc_offset);
+    memcpy(s_scratch + crc_offset, &meta.crc, sizeof(meta.crc));
+    UINT size = (UINT)(crc_offset + sizeof(meta.crc));
 
+    /* Update in place within one FAT sector. Truncating before the write
+       could discard the only copy of the session boundaries on an I/O error. */
     FIL f;
-    if (f_open(&f, path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
-        return false;
-    }
+    if (f_open(&f, path, FA_OPEN_ALWAYS | FA_WRITE) != FR_OK) return false;
     UINT bw = 0;
-    FRESULT fr = f_write(&f, &meta, sizeof(meta), &bw);
-    if (fr == FR_OK) {
-        fr = f_sync(&f);
-    }
-    f_close(&f);
-    if (fr == FR_OK && bw == sizeof(meta)) {
+    FRESULT fr = f_write(&f, s_scratch, size, &bw);
+    if (fr == FR_OK && bw == size && f_size(&f) > size) fr = f_truncate(&f);
+    FRESULT close_result = f_close(&f); /* flush both payload and FAT directory entry */
+    if (fr == FR_OK && close_result == FR_OK && bw == size) {
         s_meta_dirty = false;
         return true;
     }
@@ -431,27 +479,6 @@ uint32_t media_default_capacity_lba(void)
     return DEFAULT_CAPACITY_LBA;
 }
 
-static bool create_and_blank(const char *path, uint32_t sectors)
-{
-    if (!storage_create_blank_image(path, sectors)) {
-        return false;
-    }
-    s_status.path[0] = '\0';
-    if (!media_load(path)) {
-        return false;
-    }
-    s_status.capacity_lba = sectors;
-    s_status.blank = true;
-    s_status.formatted = false;
-    s_status.complete = false;
-    s_status.session_open = false;
-    s_status.data_lba = 0;
-    s_status.nwa = 0;
-    s_status.track_start = 0;
-    s_meta_dirty = true;
-    return media_save_meta();
-}
-
 bool media_create_blank(const char *path, uint32_t sectors)
 {
     if (!path || !sectors) {
@@ -460,7 +487,7 @@ bool media_create_blank(const char *path, uint32_t sectors)
     if (s_status.present && !media_eject()) {
         return false;
     }
-    return create_and_blank(path, sectors);
+    return storage_create_blank_image(path, sectors) && load_image(path, true);
 }
 
 bool media_new_blank(char *out_path, size_t out_path_size)
@@ -483,10 +510,15 @@ bool media_can_write(uint32_t lba, uint32_t blocks)
     if (!s_status.present || !s_status.writable || s_status.write_protected) {
         return false;
     }
-    if (blocks == 0 || lba >= s_status.capacity_lba) {
-        return false;
+    if (!blocks || (uint64_t)lba + blocks > s_status.capacity_lba) return false;
+    if (s_status.formatted) return true;
+    if (s_status.complete) return false;
+    if (s_status.session_open) {
+        /* Retries may rewrite the current track; no write may touch a closed
+           track. Keep the original first-track addressing used by burners. */
+        return lba >= s_status.track_start && (s_status.session_count == 1 || lba <= s_status.nwa);
     }
-    return (uint64_t)lba + blocks <= s_status.capacity_lba;
+    return s_status.session_count < MEDIA_MAX_SESSIONS && (s_status.blank || lba == s_status.nwa);
 }
 
 bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks)
@@ -519,6 +551,14 @@ bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks)
     return true;
 }
 
+static void open_session(void)
+{
+    s_status.track_start = s_status.nwa;
+    s_status.session_starts[s_status.session_count++] = s_status.track_start;
+    s_status.blank = false;
+    s_status.session_open = true;
+}
+
 bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
 {
     if (!media_can_write(lba, blocks) || !src) {
@@ -538,14 +578,7 @@ bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
         return false;
     }
 
-    if (s_status.blank) {
-        s_status.blank = false;
-        s_status.track_start = 0;
-    }
-    if (!s_status.formatted) {
-        s_status.complete = false;
-        s_status.session_open = true;
-    }
+    if (!s_status.formatted && !s_status.session_open) open_session();
     uint32_t end = lba + blocks;
     if (end > s_status.data_lba) {
         s_status.data_lba = end;
@@ -639,6 +672,8 @@ bool media_blank(void)
     s_status.data_lba = 0;
     s_status.nwa = 0;
     s_status.track_start = 0;
+    s_status.session_count = 0;
+    memset(s_status.session_starts, 0, sizeof(s_status.session_starts));
     s_meta_dirty = true;
     if (!media_save_meta()) {
         return false;
@@ -676,6 +711,8 @@ bool media_format_capacity(uint32_t blocks)
     s_status.data_lba = 0;
     s_status.nwa = 0;
     s_status.track_start = 0;
+    s_status.session_count = 1;
+    memset(s_status.session_starts, 0, sizeof(s_status.session_starts));
     s_meta_dirty = true;
     if (!media_save_meta()) {
         return false;
@@ -693,46 +730,37 @@ bool media_is_formatted(void)
 
 bool media_close_session(bool finalize)
 {
-    if (!s_status.present || !s_status.writable) {
-        return false;
+    if (!s_status.present || !s_status.writable || s_status.write_protected) return false;
+    if (s_status.session_open) {
+        if (s_status.track_start == s_status.data_lba) {
+            /* A reservation closed before its first WRITE created no recorded track. */
+            s_status.session_starts[--s_status.session_count] = 0;
+            s_status.track_start = s_status.session_count ? s_status.session_starts[s_status.session_count - 1] : 0;
+            s_status.blank = s_status.session_count == 0;
+        }
+        s_status.session_open = false;
+        s_meta_dirty = true;
     }
-    if (f_sync(&s_file) != FR_OK) {
-        return false;
-    }
-    s_status.session_open = false;
-    if (finalize) {
+    if (finalize && !s_status.blank && !s_status.complete) {
         s_status.complete = true;
-        s_status.blank = false;
-        s_status.nwa = s_status.data_lba;
+        s_meta_dirty = true;
     }
-    s_meta_dirty = true;
     LOGF("media: close session finalize=%d data=%lu", finalize ? 1 : 0,
          (unsigned long)s_status.data_lba);
-    return media_save_meta();
+    return media_sync();
 }
 
 bool media_reserve_track(uint32_t lba, uint32_t blocks)
 {
-    (void)blocks;
-    if (!s_status.present || !s_status.writable || s_status.write_protected) {
-        return false;
-    }
-    if (lba > s_status.capacity_lba) {
-        return false;
-    }
+    if (!s_status.present || !s_status.writable || s_status.write_protected ||
+        (uint64_t)lba + blocks > s_status.capacity_lba) return false;
     /* A formatted disc already has its fixed-packet track. */
-    if (s_status.formatted) {
-        return true;
-    }
-    if (s_status.blank) {
-        s_status.track_start = lba;
-    }
-    /* A reserved track means the disc is no longer "empty" from the host's
-       point of view: MMC disc status must become Incomplete/Appendable. */
-    s_status.blank = false;
-    s_status.complete = false;
-    s_status.session_open = true;
-    s_status.nwa = lba;
+    if (s_status.formatted) return true;
+    if (s_status.complete) return false;
+    if (s_status.session_open) return lba == s_status.nwa || lba == s_status.track_start;
+    if (lba != s_status.nwa || lba >= s_status.capacity_lba ||
+        s_status.session_count == MEDIA_MAX_SESSIONS) return false;
+    open_session();
     s_meta_dirty = true;
     LOGF("media: reserve track lba=%lu blocks=%lu", (unsigned long)lba,
          (unsigned long)blocks);

@@ -8,6 +8,7 @@
 #define MEDIA_PATH_MAX 300
 #define MEDIA_NAME_MAX 96
 #define MEDIA_LABEL_MAX 40
+#define MEDIA_MAX_SESSIONS 99u   /* one data track per CD session */
 
 typedef enum {
     MEDIA_KIND_NONE = 0,
@@ -27,9 +28,11 @@ typedef struct {
     media_kind_t kind;
     uint32_t capacity_lba;
     uint32_t nominal_lba;    /* physical/ATIP capacity for TOC lead-out */
-    uint32_t data_lba;      /* lead-out position for a single data track */
+    uint32_t data_lba;      /* first LBA past the last recorded sector */
     uint32_t nwa;
-    uint32_t track_start;
+    uint32_t track_start;   /* start of the last created track */
+    uint8_t session_count;  /* includes the last track while reserved/open */
+    uint32_t session_starts[MEDIA_MAX_SESSIONS]; /* indexed by session number - 1 */
     uint32_t generation;
     uint32_t write_count;
     uint32_t read_count;

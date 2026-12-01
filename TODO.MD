@@ -13,8 +13,10 @@ For high-capacity DVD/BD and USB 2.0 performance, use
       post-FORMAT `READ TRACK`/`WRITE` with the real-drive capture.
 - [x] Cover TinyUSB failed-IN halt/clear/CSW, short successful IN and reset
       recovery with host tests. Verify the same ordering with USBPcap on hardware.
-- [ ] On `1.2.1-explorer.1`, burn and reload separate Mastered and Live File
-      System images in Explorer. Compare file hashes as described in the README.
+- [x] Explorer on `1.2.1-explorer.1`: recognize a blank 700 MiB image,
+      burn a first Mastered session and read its filesystem after reinsertion.
+- [ ] On `1.2.1-explorer.2`, append a new file with Explorer's Mastered wizard,
+      reload and verify both files. Capture the append attempt if it fails.
 
 ## P1 — Hardware validation of v1.2.0
 

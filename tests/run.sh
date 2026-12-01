@@ -22,10 +22,11 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -DCDRW_HOST_TEST \
     third_party/fatfs/ff.c third_party/fatfs/ffunicode.c \
     -o build-host/fatfs_smoke
 
+tmp=$(mktemp -d)
+trap 'rm -rf -- "${tmp:?}"' EXIT
+
 # Exercise the real media stack with an external MBR/FAT32 fixture when available.
 if command -v mkfs.vfat >/dev/null && command -v mcopy >/dev/null; then
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
     dd if=/dev/zero of="$tmp/sd.img" bs=1M count=64 status=none
     python3 - "$tmp/sd.img" <<'PY'
 import struct, sys
@@ -51,5 +52,22 @@ PY
 else
     ./build-host/fatfs_smoke
 fi
+
+# Import the first directory into the second ISO, keeping its file at its original LBA.
+# The test follows the persisted format-1 TOC and reads both files through READ(10).
+mkdir "$tmp/old" "$tmp/new"
+printf 'Contents of the original session.\n' >"$tmp/old/OLD.TXT"
+printf 'A new file from the appended session.\n' >"$tmp/new/NEW.TXT"
+for tool in genisoimage xorriso; do
+    command -v "$tool" >/dev/null || continue
+    author=("$tool")
+    if [[ $tool == xorriso ]]; then author+=(-as mkisofs); fi
+    first="$tmp/$tool-1.iso"
+    second="$tmp/$tool-2.iso"
+    "${author[@]}" -quiet -R -o "$first" "$tmp/old"
+    next=$(( $(wc -c <"$first") / 2048 ))
+    "${author[@]}" -quiet -R -C "0,$next" -M "$first" -o "$second" "$tmp/new"
+    ./build-host/fatfs_smoke --iso "$first" "$second" "$tmp/old/OLD.TXT" "$tmp/new/NEW.TXT"
+done
 
 echo "all host tests passed"

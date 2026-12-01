@@ -253,6 +253,8 @@ static void reset_media(void)
     g_media.kind = MEDIA_KIND_CDRW;
     g_media.capacity_lba = 100;
     g_media.blank = false;
+    g_media.formatted = true; /* fixed-packet test medium permits overwrites */
+    g_media.session_count = 1;
     g_media.complete = true;
     g_media.data_lba = 10;
     g_media.nwa = 10;

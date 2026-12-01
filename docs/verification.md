@@ -1,5 +1,18 @@
 # 验证记录
 
+## v1.2.1-explorer.2 · Mastered 追加刻录
+
+用户在 Windows 上用上一版测试固件完成首次 Mastered 刻录。重插时，设备地址 6 的 USBPcap 记录覆盖 11.37 秒、310 条 BOT 命令，从枚举到读取已刻录卷。追加尝试发生在这段抓包范围之外。
+
+| 数据帧 | 命令 | 实机返回及判断 |
+|---|---|---|
+| 214 | READ DISC INFORMATION | 21 次相同回复。状态 `1D` 同时表示整盘可追加、末会话已完成。MMC 顺序写 CD 在两次刻录之间应报告可追加、下一会话为空。 |
+| 318、324 | READ TOC，格式 0、1 | 第一轨从 LBA 0 开始，lead-out 为 726。最后一个可导入的已完成会话为 1。 |
+| 396 | READ TRACK INFORMATION，轨号 1 | 旧轨长 726、末地址 725，却同时返回有效 NWA 726、空闲 357674。新的响应将 NWA 和剩余空间归到第 2 轨（也可用 `FFh` 查询）。 |
+| 226、238、426、480 | READ(10) | ISO9660 和 Joliet 的卷长度都是 306 × 2048 字节，恰好 612 KiB。UDF 分区从 288 开始、长 18 块，标记只读；LVID 的 `freeSpaceTable[0]` 为 0。烧录软件显示的 699 MiB 来自整个介质可追加的空间。 |
+
+新固件沿用连续的虚拟 LBA。在这张旧盘上，首次追加的起点仍为 726。固件保留已完成会话的轨道边界，在重新插盘时通过格式 1 TOC 指向最后完成的会话。主机回归使用真实 FatFs 和 ISO9660 多会话镜像，分别用 genisoimage、xorriso 生成第二会话；重新挂载后从新目录读取第一会话及第二会话的文件，均与源文件逐字节相同。Windows IMAPI 对 UDF 的导入、追加及界面结果需实机复测。[Windows 多会话刻录](https://learn.microsoft.com/en-us/windows/win32/imapi/creating-a-multisession-disc)
+
 ## v1.2.1-explorer.1 主机回归
 
 Windows 光驱驱动会在启动时用 `GET CONFIGURATION` 查询设备支持的全部特性，再按当前介质或单项特性查询。针对 Profile List 的 12 字节短查询，旧固件在头部声明整张特性表的长度（120 字节）；测试固件返回前 12 字节，声明该项完整响应为 20 字节。读单项、无盘启动后装盘、空盘顺序写以及格式化后的固定包写均有回归断言。[微软光驱驱动的单项查询检查](https://github.com/microsoft/Windows-driver-samples/blob/800278d3a66158b2f0f7eb6e9ce880bedb54def3/storage/class/cdrom/src/init.c#L2310-L2362)

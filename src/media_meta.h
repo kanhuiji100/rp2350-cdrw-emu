@@ -12,8 +12,15 @@
  * changes the exposed optical capacity.
  */
 #define CDRW_META_MAGIC "RPCDRW01"
-#define CDRW_META_VERSION 2u
+#define CDRW_META_VERSION 2u         /* 0 or 1 track, including fixed-packet discs */
+#define CDRW_META_VERSION_SESSIONS 3u
 #define CDRW_META_SIZE 48u
+
+/* V3 uses the same 44-byte prefix. reserved[0] holds the track count (2..99).
+ * That many little-endian uint32_t start LBAs follow the prefix, in order.
+ * A trailing CRC32 covers the prefix and all start LBAs. The final track may
+ * start at data_lba only while an empty reservation is open. The first start
+ * is normally zero but can retain a nonzero track_start from a legacy disc. */
 
 enum {
     CDRW_META_FLAG_BLANK = 1u << 0,

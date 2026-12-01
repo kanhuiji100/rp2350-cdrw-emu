@@ -66,7 +66,8 @@ static struct {
 
     uint8_t cbw[BOT_CBW_SIZE] __attribute__((aligned(4)));
     uint8_t csw[BOT_CSW_SIZE] __attribute__((aligned(4)));
-    uint8_t scsi_buf[4096] __attribute__((aligned(4)));
+    /* Full TOC: five 11-byte entries per sequential session plus first C0. */
+    uint8_t scsi_buf[4 + (5 * MEDIA_MAX_SESSIONS + 1) * 11] __attribute__((aligned(4)));
     uint8_t out_cmd[OUT_CMD_MAX] __attribute__((aligned(4)));
     uint8_t io[IO_CHUNK] __attribute__((aligned(4)));
     uint8_t io2[IO_CHUNK] __attribute__((aligned(4)));

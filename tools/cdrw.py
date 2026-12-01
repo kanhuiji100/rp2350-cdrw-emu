@@ -23,6 +23,8 @@ from pathlib import Path
 SECTOR = 2048
 META_MAGIC = b"RPCDRW01"
 META_VERSION = 2
+META_VERSION_SESSIONS = 3
+MAX_SESSIONS = 99
 META_STRUCT = struct.Struct("<8sHHIIII16sI")
 assert META_STRUCT.size == 48
 
@@ -42,6 +44,17 @@ class Meta:
     nwa: int = 0
     track_start: int = 0
     flags: int = FLAG_BLANK
+    session_starts: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.session_starts:
+            self.track_start = self.session_starts[-1]
+        elif not self.blank and (self.data_lba or self.session_open or self.formatted):
+            self.session_starts = (self.track_start,)
+
+    @property
+    def session_count(self) -> int:
+        return len(self.session_starts)
 
     @property
     def blank(self) -> bool:
@@ -63,36 +76,77 @@ class Meta:
     def formatted(self) -> bool:
         return bool(self.flags & FLAG_FORMATTED)
 
+    def _validate_sessions(self) -> None:
+        starts = self.session_starts
+        if not 2 <= len(starts) <= MAX_SESSIONS or self.blank or self.formatted:
+            raise ValueError("invalid multisession disc state")
+        if self.complete and self.session_open:
+            raise ValueError("finalized disc contains an open session")
+        if starts[0] < 0 or any(a >= b for a, b in zip(starts, starts[1:])):
+            raise ValueError("invalid session start order")
+        if self.nwa != self.data_lba or not starts[-1] <= self.data_lba <= self.capacity_lba:
+            raise ValueError("session extends beyond recorded data or capacity")
+        if starts[-1] >= self.capacity_lba:
+            raise ValueError("session starts beyond the last sector")
+        if starts[-1] == self.data_lba and not self.session_open:
+            raise ValueError("empty closed session")
+
     def to_bytes(self) -> bytes:
+        version = META_VERSION
+        count = 0
+        table = b""
+        if self.session_count > 1:
+            self._validate_sessions()
+            version = META_VERSION_SESSIONS
+            count = self.session_count
+            table = struct.pack(f"<{count}I", *self.session_starts)
         head = META_STRUCT.pack(
-            META_MAGIC,
-            META_VERSION,
-            self.flags,
-            self.capacity_lba,
-            self.data_lba,
-            self.nwa,
-            self.track_start,
-            b"\0" * 16,
-            0,
+            META_MAGIC, version, self.flags, self.capacity_lba, self.data_lba,
+            self.nwa, self.track_start, struct.pack("<4I", count, 0, 0, 0), 0,
         )
-        crc = zlib.crc32(head[:-4]) & 0xFFFFFFFF
-        return head[:-4] + struct.pack("<I", crc)
+        payload = head[:-4] + table
+        return payload + struct.pack("<I", zlib.crc32(payload))
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> "Meta":
         if len(raw) < META_STRUCT.size:
             raise ValueError("metadata too short")
-        magic, version, flags, cap, data, nwa, start, reserved, crc = META_STRUCT.unpack_from(raw)
+        magic, version, flags, cap, data, nwa, start, reserved, _ = META_STRUCT.unpack_from(raw)
         if magic != META_MAGIC:
             raise ValueError("bad metadata magic")
-        if version not in (1, META_VERSION):
+        if version not in (1, META_VERSION, META_VERSION_SESSIONS):
             raise ValueError(f"unsupported metadata version {version}")
-        calc = zlib.crc32(raw[:44]) & 0xFFFFFFFF
-        if calc != crc:
+        if zlib.crc32(raw[:-4]) != struct.unpack_from("<I", raw, len(raw) - 4)[0]:
             raise ValueError("metadata CRC mismatch")
-        if not (0 < cap <= 4_000_000):
+        if not 0 < cap <= 4_000_000:
             raise ValueError("invalid capacity")
-        return cls(cap, data, nwa, start, flags)
+        if version == META_VERSION_SESSIONS:
+            count = struct.unpack_from("<I", reserved)[0]
+            if not 2 <= count <= MAX_SESSIONS or len(raw) != META_STRUCT.size + 4 * count:
+                raise ValueError("invalid session table length")
+            starts = struct.unpack_from(f"<{count}I", raw, META_STRUCT.size - 4)
+            if starts[-1] != start:
+                raise ValueError("last track start disagrees with session table")
+            meta = cls(cap, data, nwa, start, flags, starts)
+            meta._validate_sessions()
+            return meta
+        if len(raw) != META_STRUCT.size:
+            raise ValueError("invalid legacy metadata length")
+        # Older packet writers could leave the disc open; a closed, unformatted
+        # reservation with no recorded data is an empty disc.
+        if flags & FLAG_BLANK:
+            data = 0
+            flags &= ~(FLAG_COMPLETE | FLAG_SESSION_OPEN)
+        data = min(data, cap)
+        if flags & FLAG_FORMATTED:
+            flags = (flags | FLAG_COMPLETE) & ~(FLAG_BLANK | FLAG_SESSION_OPEN)
+            start = 0
+        elif flags & FLAG_COMPLETE:
+            flags &= ~FLAG_SESSION_OPEN
+            data = data or cap  # Legacy finalized media could omit the extent.
+        if not data and not flags & (FLAG_FORMATTED | FLAG_SESSION_OPEN):
+            flags = (flags | FLAG_BLANK) & ~FLAG_COMPLETE
+        return cls(cap, data, data, start if start < data else 0, flags)
 
 
 def sidesector_bytes(mb: int) -> int:
@@ -110,10 +164,17 @@ def write_meta(image: Path, meta: Meta) -> None:
     os.replace(tmp, path)
 
 
-def read_meta(image: Path) -> Meta | None:
+def read_meta(image: Path, *, strict: bool = False) -> Meta | None:
+    """Return None for missing metadata. Strict callers also surface corrupt files and I/O errors."""
     try:
-        return Meta.from_bytes(meta_path(image).read_bytes())
+        with meta_path(image).open("rb") as f:
+            raw = f.read(META_STRUCT.size + 4 * MAX_SESSIONS + 1)
+        return Meta.from_bytes(raw)
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
+        if strict:
+            raise
         return None
 
 
@@ -187,11 +248,10 @@ def import_iso(iso: Path, image: Path, mb: int, force: bool) -> Meta:
 def blank_image(image: Path) -> Meta:
     if not image.exists():
         raise SystemExit(f"{image} does not exist")
-    meta = read_meta(image) or Meta(capacity_lba=image.stat().st_size // SECTOR or DEFAULT_MB * 512)
-    meta.flags = FLAG_BLANK
-    meta.data_lba = 0
-    meta.nwa = 0
-    meta.track_start = 0
+    existing = read_meta(image, strict=True)
+    if existing and existing.write_protected:
+        raise ValueError("disc is write protected")
+    meta = Meta(capacity_lba=image.stat().st_size // SECTOR)
     write_meta(image, meta)
     return meta
 
@@ -200,7 +260,7 @@ def print_info(image: Path) -> None:
     if not image.exists():
         raise SystemExit(f"{image} does not exist")
     size = image.stat().st_size
-    meta = read_meta(image)
+    meta = read_meta(image, strict=True)
     fs_blocks = detect_iso_sectors(image)
     print(f"image          : {image}")
     print(f"size           : {size} bytes ({size / (1024*1024):.2f} MiB)")
@@ -212,8 +272,12 @@ def print_info(image: Path) -> None:
         print(f"lead-out (LBA) : {meta.data_lba}")
         print(f"next writable  : {meta.nwa}")
         print(f"write protected: {meta.write_protected}")
+        print(f"sessions       : {meta.session_count}")
+        ends = (*meta.session_starts[1:], meta.data_lba)
+        for number, (start, end) in enumerate(zip(meta.session_starts, ends), 1):
+            print(f"session {number:<7}: start {start}, end {end} (exclusive)")
     else:
-        print("meta state     : missing/invalid (firmware will infer from content)")
+        print("meta state     : missing (firmware will infer from content)")
     if fs_blocks is not None:
         print(f"ISO9660 PVD    : {fs_blocks} blocks")
 
@@ -291,4 +355,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None

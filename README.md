@@ -16,7 +16,7 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 
 设备带 SSD1306 128×64 OLED 和 EC11 旋转编码器，可以脱机选盘、弹出、新建空白盘和快速擦除。
 
-> Windows 兼容性测试固件 **v1.2.1-explorer.1** 基于 v1.2.0，修复资源管理器刻录涉及的 USB 数据阶段、可写能力查询和固定包轨道状态。主机回归测试覆盖协议和镜像读写，两种资源管理器刻录方式均待 Pico 2 实机验收。
+> Windows 实机已确认 **v1.2.1-explorer.1** 的空盘容量显示、Mastered 首次刻录和重插读盘。测试固件 **v1.2.1-explorer.2** 增加 Mastered 追加会话支持。第二次刻录已通过主机镜像回归，仍待资源管理器实机验收。
 >
 > ImgBurn 刻录/Verify 和 Linux cdrecord/Kylin 的实机验证记录来自 v1.1。
 
@@ -39,7 +39,8 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 | SD SPI DMA | ✅ |
 | 写路径流水线 | ✅ |
 | Windows 资源管理器识别为 CD-RW、显示 4x | ✅ |
-| Windows 自带 Live File System / Mastered | 测试固件已构建，两种方式均待 Windows 实机验收 |
+| Windows 资源管理器 Mastered | 首次刻录已实测。追加刻录待实机复测。 |
+| Windows Live File System | 待 Windows 实机验收 |
 
 ## 硬件
 
@@ -88,7 +89,7 @@ sudo apt install -y build-essential cmake ninja-build git \
 ```bash
 ./tools/build.sh
 # 生成 build/cdrw_emulator.uf2
-# 同时复制到 dist/cdrw_emulator_v1.2.1-explorer.1.uf2
+# 同时复制到 dist/cdrw_emulator_v1.2.1-explorer.2.uf2
 ```
 
 自定义板子/引脚：
@@ -155,7 +156,7 @@ python3 tools/cdrw.py mkiso ./my_files /tmp/my_files.iso --volume-id MYDATA
 镜像格式：
 
 - `.CDR`：2048 字节/扇区的 Mode-1 用户数据，不含 2352 字节同步头/ECC
-- `.CDR.meta`：48 字节 little-endian 元数据
+- `.CDR.meta`：空盘和单轨使用 48 字节元数据，兼容 v1/v2。追加第二轨后使用带 CRC 的 v3 会话表，最多 99 个会话，每个会话一条数据轨。旧固件无法解析 v3；备份或迁移时应成对复制镜像及元数据。
 - `.ISO`：只读 CD-ROM
 
 ## 使用
@@ -178,14 +179,16 @@ Kylin 的镜像刻录也可用。
 
 ### Windows
 
-[下载 Pico 2 测试固件](dist/cdrw_emulator_v1.2.1-explorer.1.uf2)。按上文 BOOTSEL 步骤刷入，准备两张可用于测试的空白 `.CDR`，每种方式使用一张。
+[下载 Pico 2 测试固件](dist/cdrw_emulator_v1.2.1-explorer.2.uf2)。按上文 BOOTSEL 步骤刷入，Mastered 追加测试可以直接使用上一版首次刻录成功的镜像副本，同时复制其 `.meta`。Live File System 测试单独使用一张空白盘。
 
 | 资源管理器选项 | 操作 | 通过条件 |
 |---|---|---|
-| 用于 CD/DVD 播放器（Mastered） | 拖入一个文件，选择“完成刻录”。 | 向导完成。弹出并重新加载同一镜像后，能打开文件，读回的 SHA-256 与源文件相同。 |
+| 用于 CD/DVD 播放器（Mastered） | 在已刻一次的盘上，选一个不同文件名的新文件，拖入“准备好写入到光盘中的文件”，再选“完成刻录”。 | 向导完成。重新装入后，新旧两个文件均可打开，SHA-256 分别与各自源文件一致。 |
 | 类似于 U 盘（Live File System） | 等向导完成格式化，复制一个文件，再修改或追加一个文件。固件模拟的格式化忙状态约为 10 分钟。 | 两次写入均成功。安全弹出并重新加载同一镜像后，文件内容与最后一次写入一致。 |
 
-在 PowerShell 中可用 `Get-FileHash -Algorithm SHA256` 分别核对原文件和光盘上的副本。如遇失败，记录 Windows 版本、刻录选项、错误码和发生步骤。USBPcap 可从插入设备前开始抓取，在 Wireshark 中按模拟器的 USB 地址过滤。对 Live File System，重点查看 `FORMAT UNIT`（04h）之后的 `TEST UNIT READY`、`READ TRACK INFORMATION`（52h）及首次 `WRITE(10)`（2Ah）。
+已刻录的 Mastered 文件系统可以显示“0 字节可用”。Windows 的 CD 卷查询与 IMAPI 的可追加扇区查询面向不同用途。刻录向导会导入上次会话，并将新增的文件目录写入下一会话。[Windows 卷空间查询](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw) · [IMAPI 追加会话](https://learn.microsoft.com/en-us/windows/win32/imapi/creating-a-multisession-disc)
+
+在 PowerShell 中可用 `Get-FileHash -Algorithm SHA256` 分别核对原文件和光盘上的副本。如遇失败，记录 Windows 版本、刻录选项、错误码和发生步骤。USBPcap 可从插入设备前开始抓取，在 Wireshark 中按模拟器的 USB 地址过滤。对 Mastered，请覆盖选择新文件、点击“完成刻录”、直到成功或出现错误的全过程。对 Live File System，重点查看 `FORMAT UNIT`（04h）之后的 `TEST UNIT READY`、`READ TRACK INFORMATION`（52h）及首次 `WRITE(10)`（2Ah）。
 
 接手开发请先读 [AGENT.MD](AGENT.MD) 和 [TODO.MD](TODO.MD)。
 
@@ -254,7 +257,7 @@ Kylin 的镜像刻录也可用。
 ## 已知限制
 
 - 只模拟 CD 类介质，不模拟 DVD。
-- Windows 资源管理器的格式化、刻录、重新加载及文件级修改仍需实机验证。已有实机记录的 Windows 刻录工具为 ImgBurn。
+- Windows Mastered 追加和 Live File System 的格式化、文件级修改仍待实机验证。
 - exFAT 只支持挂载/读写，不在 MCU 上格式化；卡需先在 PC 上格式化为 exFAT。
 - 快速擦除只清首尾各 1 MiB，不是完整 700 MB 擦除。
 - 4x 是 USB 1.1 下可靠速度；8x 以上可能 underrun。

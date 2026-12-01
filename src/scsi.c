@@ -1,5 +1,5 @@
 /*
- * Portable SCSI MMC command subset for a single-session CD-RW/CD-ROM.
+ * Portable SCSI MMC command subset for a CD-RW/CD-ROM.
  * The command parser has no USB or Pico dependencies so it can also be built
  * and exercised by the host-side unit tests.
  */
@@ -99,6 +99,7 @@ typedef struct {
     bool event_pending;
     bool busy_reported;
     bool features_changed;
+    bool write_page_selected;
     uint8_t event_code;
     uint8_t write_page[sizeof(default_write_page)];
     uint16_t read_speed_kbs;
@@ -217,6 +218,8 @@ void scsi_notify_media_change(bool inserted)
 {
     s_scsi.busy_reported = false;
     s_scsi.features_changed = false;
+    s_scsi.write_page_selected = false;
+    memcpy(s_scsi.write_page, default_write_page, sizeof(default_write_page));
     set_ua(SENSE_UNIT_ATTENTION, ASC_MEDIUM_CHANGED, 0);
     scsi_notify_media_event(inserted ? 2 : 3);
 }
@@ -372,7 +375,7 @@ bool scsi_write_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t data_len,
         /* Real CD-RW burners accept lead-in/lead-out writes that lie outside
            the user data area.  We cannot store them, but must consume the
            data and return GOOD so TAO/SAO sessions can proceed. */
-        if (!m->formatted && l >= m->capacity_lba) {
+        if (!m->formatted && !m->complete && l >= m->capacity_lba) {
             s_write_debug.discard = 1;
             if (discard) *discard = true;
             *lba = l;
@@ -381,6 +384,10 @@ bool scsi_write_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t data_len,
             return true;
         }
         fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        return false;
+    }
+    if (!media_can_write(l, n)) {
+        fail(SENSE_ILLEGAL_REQUEST, 0x21, 0x02); /* invalid address for write */
         return false;
     }
     *lba = l;
@@ -445,6 +452,7 @@ static void put_mode_page(uint8_t *buf, uint32_t *len, uint8_t page, uint8_t pc)
         memset(p + 2, 0, 28);
         p[2] = 0x07; /* CD-R read, CD-RW read, Method 2 */
         p[3] = (m->present && m->writable && !m->write_protected) ? 0x02 : 0x00;
+        p[4] = 0x40; /* reads multisession CDs */
         p[6] = 0x29; /* tray, eject, lock */
         p[8] = (uint8_t)(s_scsi.read_speed_kbs >> 8);
         p[9] = (uint8_t)s_scsi.read_speed_kbs;
@@ -593,6 +601,15 @@ static void feature_begin(uint8_t *buf, uint32_t *len, uint16_t code,
     *len += 4 + add_len;
 }
 
+/* Each sequential Mastered session contains one Mode-1 data track. The
+   invisible track in the next empty session is reported before it is written. */
+static bool has_next_track(const media_status_t *m)
+{
+    return m->kind == MEDIA_KIND_CDRW && !m->formatted && !m->complete &&
+           !m->session_open && m->session_count < MEDIA_MAX_SESSIONS &&
+           m->nwa < m->capacity_lba;
+}
+
 static int32_t get_configuration(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
 {
     uint8_t request_type = cdb[1] & 3;
@@ -602,7 +619,8 @@ static int32_t get_configuration(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
     bool cdrw = has_media && m->kind == MEDIA_KIND_CDRW;
     bool writable = cdrw && m->writable && !m->write_protected;
     bool packet = writable && m->formatted;
-    bool sequential = writable && !m->formatted && !m->complete;
+    bool sequential = writable && !m->formatted && !m->complete &&
+                      (has_next_track(m) || m->session_open);
     uint16_t start_feature = util_be16(cdb + 2);
     uint8_t body[400];
     uint32_t len = 0;
@@ -703,16 +721,21 @@ static int32_t read_disc_information(uint8_t *buf)
     util_put_be16(buf, 32);
     bool really_blank = m->blank && m->data_lba == 0;
     uint8_t erasable = (m->writable && !m->write_protected) ? 0x10 : 0;
-    bool session_closed = m->complete || (!m->session_open && m->data_lba != 0);
-    uint8_t state = really_blank ? 0 : (session_closed ? 3 : 1);
-    uint8_t status = really_blank ? 0 : (m->complete ? 2 : 1);
+    bool next = has_next_track(m);
+    bool closed = !really_blank && !m->session_open && !next;
+    /* A closed appendable session leaves an empty next session. Complete
+       last session + incomplete disc (1Dh) is an invalid MMC combination. */
+    uint8_t state = closed ? 3 : (m->session_open ? 1 : 0);
+    uint8_t status = really_blank ? 0 : (closed ? 2 : 1);
+    uint8_t last = m->session_count + (next ? 1 : 0);
+    if (!last) last = 1;
     buf[2] = erasable | (uint8_t)(state << 2) | status;
     buf[3] = 1;
-    buf[4] = 1;
-    buf[5] = 1;
-    buf[6] = 1;
+    buf[4] = last;
+    buf[5] = last;
+    buf[6] = last;
     buf[7] = m->complete ? 0x80 : 0x00;
-    buf[8] = m->complete ? 0x00 : 0xFF;
+    buf[8] = really_blank ? 0xFF : 0x00;
     if (m->complete) {
         util_put_be32(buf + 12, 0x00029900);
         util_put_be32(buf + 16, 0xFFFFFFFFu);
@@ -723,6 +746,10 @@ static int32_t read_disc_information(uint8_t *buf)
         buf[21] = 0x4F;
         buf[22] = 0x3B;
         buf[23] = 0x4A;
+    } else if (!closed) {
+        /* Virtual session boundaries have no stored lead-in/out sectors. */
+        util_format_lba_msf(next ? m->nwa : m->track_start, buf + 17);
+        util_format_lba_msf(m->capacity_lba, buf + 21);
     } else {
         util_put_be32(buf + 16, 0xFFFFFFFFu);
         util_put_be32(buf + 20, 0xFFFFFFFFu);
@@ -730,7 +757,7 @@ static int32_t read_disc_information(uint8_t *buf)
     LOGF("DISCINFO blank=%d complete=%d data=%lu sessions=%u state=%u status=%u",
          m->blank ? 1 : 0, m->complete ? 1 : 0, (unsigned long)m->data_lba,
          buf[4], state, status);
-    return m->complete ? 34 : 36;
+    return really_blank ? 36 : 34;
 }
 
 static int32_t read_track_information(const uint8_t *cdb, uint8_t *buf)
@@ -739,69 +766,65 @@ static int32_t read_track_information(const uint8_t *cdb, uint8_t *buf)
     if (require_media() < 0) return -1;
     uint8_t type = cdb[1] & 0x03;
     uint32_t number = util_be32(cdb + 2);
-    if (type == 0) {
-        if (number >= m->capacity_lba) {
-            return fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+    bool next = has_next_track(m);
+    uint8_t last = m->session_count + (next ? 1 : 0);
+    uint32_t track = number;
+    if (type == 0) { /* LBA */
+        if (number >= m->capacity_lba) return fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+        if (next && number >= m->nwa) {
+            track = last;
+        } else {
+            track = m->session_count;
+            while (track > 1 && number < m->session_starts[track - 1]) track--;
+            if (!m->formatted && !m->session_open && number >= m->data_lba)
+                return fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
         }
-    } else if (type == 1) {
-        if (!(number == 0 || number == 1 || number == 0xFF)) {
-            return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+    } else if (type == 1) { /* track number */
+        if (number == 0xFF) {
+            if (!next && !m->session_open && !m->formatted)
+                return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            track = last;
+        } else if (number == 0) {
+            track = 1; /* existing first-track alias */
         }
-    } else if (type == 2) {
-        if (number != 1) {
-            return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-        }
-    } else {
+    } else if (type != 2) { /* session N starts at track N */
         return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
     }
+    if (!track || track > last) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
 
-    /* Track, session and LBA addressing describe the same single track. */
-    if (m->kind == MEDIA_KIND_CDRW && (m->blank || m->formatted)) {
-        uint32_t len = m->formatted ? 36 : 48;
-        memset(buf, 0, len);
-        util_put_be16(buf, len - 2);
-        buf[2] = 1;
-        buf[3] = 1;
-        buf[5] = 0x05;
-        util_put_be32(buf + 24, m->capacity_lba); /* Track Size */
-        if (m->formatted) {
-            buf[6] = 0xB1; /* reserved, packet, fixed packet, Mode 1 */
-            buf[7] = 0x02; /* LRA valid */
-            util_put_be32(buf + 12, 0xFFFFFFFFu);
-            util_put_be32(buf + 20, 32);
-            util_put_be32(buf + 28, m->capacity_lba - 1);
-        } else {
-            buf[6] = 0x4F; /* blank track, data mode undetermined */
-            if (m->writable && !m->write_protected) {
-                buf[7] = 0x01; /* NWA valid, first write at LBA zero */
-                util_put_be32(buf + 16, m->capacity_lba); /* Free Blocks */
-            }
+    bool invisible = next && track == last;
+    uint32_t start = invisible ? m->nwa : m->session_starts[track - 1];
+    uint32_t end = track < m->session_count ? m->session_starts[track] : m->data_lba;
+    uint32_t len = invisible ? 48 : 36;
+    memset(buf, 0, len);
+    util_put_be16(buf, len - 2);
+    buf[2] = buf[3] = (uint8_t)track;
+    util_put_be32(buf + 8, start);
+    if (m->formatted) {
+        buf[5] = 5;
+        buf[6] = 0xB1;
+        buf[7] = 2;
+        util_put_be32(buf + 12, UINT32_MAX);
+        util_put_be32(buf + 20, 32);
+        util_put_be32(buf + 24, m->capacity_lba);
+        util_put_be32(buf + 28, m->capacity_lba - 1);
+    } else {
+        bool active = m->session_open && track == m->session_count;
+        bool writable = (invisible || active) && m->writable && !m->write_protected;
+        buf[5] = invisible ? 5 : 4;
+        buf[6] = invisible ? 0x4F : 1;
+        if (!invisible && end > start) {
+            buf[7] = 2; /* LRA valid */
+            util_put_be32(buf + 28, end - 1);
         }
-        return (int32_t)len;
+        if (writable) {
+            buf[7] |= 1; /* NWA valid only for the recording target */
+            util_put_be32(buf + 12, m->nwa);
+            util_put_be32(buf + 16, m->capacity_lba - m->nwa);
+        }
+        util_put_be32(buf + 24, (invisible || active ? m->capacity_lba : end) - start);
     }
-
-    memset(buf, 0, 36);
-    util_put_be16(buf, 34);
-    buf[2] = 1;
-    buf[3] = 1;
-    buf[5] = 0x04;
-    bool writable = m->writable && !m->write_protected;
-    bool really_blank = m->data_lba == 0;
-    buf[6] = (really_blank ? 0x40 : 0x00) | 0x01;
-    bool has_recorded = m->data_lba > 0;
-    buf[7] = (has_recorded ? 0x02 : 0x00) |
-             ((writable && (!m->complete || m->data_lba == 0)) ? 0x01 : 0x00);
-    util_put_be32(buf + 8, 0);
-    util_put_be32(buf + 12, m->data_lba);
-    uint32_t free_blocks = 0;
-    if (writable && (!m->complete || m->data_lba == 0)) {
-        free_blocks = m->capacity_lba > m->data_lba ? m->capacity_lba - m->data_lba : 0;
-    }
-    util_put_be32(buf + 16, free_blocks);
-    util_put_be32(buf + 20, 16);
-    util_put_be32(buf + 24, m->data_lba ? m->data_lba : m->capacity_lba);
-    util_put_be32(buf + 28, m->data_lba ? m->data_lba - 1 : 0);
-    return 36;
+    return (int32_t)len;
 }
 
 static void toc_address(uint8_t *buf, bool msf, uint32_t lba)
@@ -817,117 +840,108 @@ static void toc_address(uint8_t *buf, bool msf, uint32_t lba)
     }
 }
 
-static int32_t read_toc(const uint8_t *cdb, uint8_t *buf)
+typedef struct {
+    uint8_t *buf;
+    uint32_t limit;
+    uint32_t len;
+} toc_reply_t;
+
+/* A header-only probe still needs the length of the entire layout. */
+static void toc_append(toc_reply_t *reply, const uint8_t *entry, uint32_t size)
+{
+    if (reply->len < reply->limit) {
+        uint32_t room = reply->limit - reply->len;
+        memcpy(reply->buf + reply->len, entry, room < size ? room : size);
+    }
+    reply->len += size;
+}
+
+static void toc_track(toc_reply_t *reply, uint8_t ctrl, uint8_t track, bool msf, uint32_t lba)
+{
+    uint8_t entry[8] = {0, ctrl, track};
+    toc_address(entry + 4, msf, lba);
+    toc_append(reply, entry, sizeof(entry));
+}
+
+static void full_toc_session(toc_reply_t *reply, const media_status_t *m, uint8_t session,
+                             uint8_t ctrl, uint32_t leadout, bool more)
+{
+    uint8_t entry[11] = {session, ctrl, 0, 0xA0};
+    entry[8] = session; /* one recorded data track in each session */
+    toc_append(reply, entry, sizeof(entry));
+    entry[3] = 0xA1;
+    toc_append(reply, entry, sizeof(entry));
+    entry[3] = 0xA2;
+    util_format_lba_msf(leadout, entry + 8);
+    toc_append(reply, entry, sizeof(entry));
+    entry[3] = session; /* lead-in TNO is zero, POINT carries the track */
+    util_format_lba_msf(m->session_starts[session - 1], entry + 8);
+    toc_append(reply, entry, sizeof(entry));
+    if (more) {
+        entry[1] = 0x54; /* mode-5 Q, data track */
+        entry[3] = 0xB0;
+        util_format_lba_msf(leadout, entry + 4); /* next program area */
+        entry[7] = session == 1 ? 2 : 1;
+        util_format_lba_msf(m->capacity_lba, entry + 8);
+        toc_append(reply, entry, sizeof(entry));
+        if (session == 1) {
+            /* C0 exists only in the first multisession lead-in. */
+            const uint8_t c0[11] = {1, 0x54, 0, 0xC0, 0xC2, 0x40, 0xC4, 0, 97, 26, 50};
+            toc_append(reply, c0, sizeof(c0));
+        }
+    }
+}
+
+static int32_t read_toc(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
 {
     const media_status_t *m = media_get();
     if (require_media() < 0) return -1;
     bool msf = (cdb[1] & 0x02) != 0;
     uint8_t format = cdb[2] & 0x0F;
-    uint8_t start_track = cdb[6];
-    bool leadout_only = format == 0 && start_track == 0xAA;
-    if ((cdb[1] & ~0x02) != 0 || (start_track > 1 && format != 1 && !leadout_only)) {
-        return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-    }
-    uint8_t toc_ctrl = 0x15;
-    uint32_t leadout = m->data_lba;
-    if (m->formatted || (m->session_open && !m->data_lba)) {
-        /* For a fixed-packet track, the TOC describes the whole physical
-           track even when Windows has written only the first UDF packet. */
-        leadout = m->nominal_lba ? m->nominal_lba : m->capacity_lba;
-        if (leadout == 358400) leadout = format == 0 ? 359336 : 359848;
-    }
-    LOGF("TOC fmt=%u leadout=%lu blank=%d complete=%d data=%lu",
-         format, (unsigned long)leadout, m->blank ? 1 : 0,
-         m->complete ? 1 : 0, (unsigned long)m->data_lba);
-    if ((m->blank || (m->complete && m->data_lba == 0)) &&
-        (format == 0 || format == 1 || format == 2)) {
-        return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-    }
-    if (format == 0) {
-        uint32_t len = leadout_only ? 12 : 20;
-        memset(buf, 0, len);
-        buf[1] = (uint8_t)(len - 2);
-        buf[2] = 1;
-        buf[3] = 1;
-        buf[5] = toc_ctrl;
-        buf[6] = 1;
-        toc_address(buf + 8, msf, 0);
-        uint8_t *last = buf + len - 8;
-        last[1] = toc_ctrl;
-        last[2] = 0xAA;
-        toc_address(last + 4, msf, leadout);
-        return (int32_t)len;
-    }
-    if (format == 1) {
-        uint32_t len = 12;
-        memset(buf, 0, len);
-        buf[1] = 10;
-        buf[2] = 1;
-        buf[3] = 1;
-        buf[5] = toc_ctrl;
-        buf[6] = 1;
-        toc_address(buf + 8, msf, 0);
-        return (int32_t)len;
-    }
-    if (format == 2) {
-        uint32_t len = 4 + 4 * 11;
-        memset(buf, 0, len);
-        buf[1] = (uint8_t)(len - 2);
-        buf[2] = 1;
-        buf[3] = 1;
-        uint8_t *p = buf + 4;
-        for (int i = 0; i < 3; i++) {
-            p[0] = 1;
-            p[1] = toc_ctrl;
-            p[2] = 0;
-            p[3] = (uint8_t)(0xA0 + i);
-            if (i == 0 || i == 1) {
-                p[8] = 1;
-            } else {
-                p[8] = (uint8_t)((leadout + 150) / (75 * 60));
-                p[9] = (uint8_t)(((leadout + 150) / 75) % 60);
-                p[10] = (uint8_t)((leadout + 150) % 75);
+    uint8_t start = cdb[6];
+    if ((cdb[1] & ~0x02) != 0) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+    uint32_t alloc = util_be16(cdb + 7);
+    toc_reply_t reply = {buf, cap < alloc ? cap : alloc, 4};
+    uint8_t header[4] = {0};
+    if (format <= 2) {
+        uint8_t closed = m->session_count;
+        if (m->session_open && closed) closed--;
+        if (!closed || !m->data_lba) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        header[2] = 1;
+        header[3] = closed;
+        uint8_t ctrl = m->formatted ? 0x15 : 0x14;
+        uint32_t leadout = m->session_open ? m->session_starts[closed] : m->data_lba;
+        if (m->formatted) {
+            leadout = m->nominal_lba ? m->nominal_lba : m->capacity_lba;
+            if (leadout == 358400) leadout = format == 0 ? 359336 : 359848;
+        }
+        if (!start) start = 1;
+        if (format == 0) {
+            if (start > closed && start != 0xAA) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            for (uint8_t i = start; i <= closed; i++) {
+                toc_track(&reply, ctrl, i, msf, m->session_starts[i - 1]);
             }
-            p += 11;
+            toc_track(&reply, ctrl, 0xAA, msf, leadout);
+        } else if (format == 1) {
+            toc_track(&reply, ctrl, closed, msf, m->session_starts[closed - 1]);
+        } else {
+            if (start > closed) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+            for (uint8_t i = start; i <= closed; i++) {
+                bool more = i < m->session_count || has_next_track(m);
+                uint32_t end = i < closed ? m->session_starts[i] : leadout;
+                full_toc_session(&reply, m, i, ctrl, end, more);
+            }
         }
-        p[0] = 1;
-        p[1] = toc_ctrl;
-        p[2] = 1;
-        p[3] = 1;
-        p[8] = 0;
-        p[9] = 2;
-        p[10] = 0;
-        return (int32_t)len;
+    } else if (format == 4 && m->kind == MEDIA_KIND_CDRW) {
+        uint8_t atip[28] = {0xC2, 0x40, 0xC4, 0, 97, 26, 50};
+        util_format_lba_msf(m->nominal_lba ? m->nominal_lba : m->capacity_lba, atip + 8);
+        toc_append(&reply, atip, sizeof(atip));
+    } else if (format != 3) {
+        return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
     }
-    if (format == 3) {
-        memset(buf, 0, 4);
-        buf[1] = 2;
-        return 4;
-    }
-    if (format == 4) {
-        if (m->kind != MEDIA_KIND_CDRW) {
-            return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-        }
-        uint32_t len = 4 + 28;
-        memset(buf, 0, len);
-        buf[1] = 30;
-        uint8_t *p = buf + 4;
-        p[0] = 0xC2;
-        p[1] = 0x40;
-        p[2] = 0xC4;
-        p[3] = 0;
-        p[4] = 97;
-        p[5] = 26;
-        p[6] = 50;
-        p[7] = 0;
-        uint32_t lo = m->capacity_lba + 150u;
-        p[8] = (uint8_t)(lo / (75u * 60u));
-        p[9] = (uint8_t)((lo / 75u) % 60u);
-        p[10] = (uint8_t)(lo % 75u);
-        p[11] = 0;
-        return (int32_t)len;
-    }
-    return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+    util_put_be16(header, reply.len - 2);
+    if (reply.limit) memcpy(buf, header, reply.limit < 4 ? reply.limit : 4);
+    return (int32_t)(reply.len < reply.limit ? reply.len : reply.limit);
 }
 
 static int32_t get_event_status(const uint8_t *cdb, uint8_t *buf)
@@ -987,7 +1001,10 @@ static int32_t read_capacity(uint8_t *buf)
     const media_status_t *m = media_get();
     if (require_media() < 0) return -1;
     memset(buf, 0, 8);
-    util_put_be32(buf, m->capacity_lba ? m->capacity_lba - 1 : 0);
+    /* A recorded sequential CD has a readable extent and a separate writable
+       capacity. Retain nominal capacity for the blank-disc Explorer dialog. */
+    uint32_t blocks = !m->formatted && m->data_lba ? m->data_lba : m->capacity_lba;
+    util_put_be32(buf, blocks ? blocks - 1 : 0);
     util_put_be32(buf + 4, SCSI_SECTOR_SIZE);
     return 8;
 }
@@ -1131,9 +1148,7 @@ static int32_t close_track_session(const uint8_t *cdb)
 {
     if (require_media() < 0) return -1;
     const media_status_t *m = media_get();
-    if (!m->writable) {
-        return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
-    }
+    if (!m->writable || m->write_protected) return fail(SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0);
     uint8_t function = cdb[2] & 0x07;
     if (function == 0) {
         return 0;
@@ -1142,17 +1157,17 @@ static int32_t close_track_session(const uint8_t *cdb)
         if (!media_sync()) return fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
         return 0;
     }
-    if (function == 2) {
-        /* Close current session, keep the disc appendable. */
-        if (!media_close_session(false)) {
-            return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
-        }
-        return 0;
-    }
-    if (function == 3) {
-        if (!media_close_session(true)) {
-            return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
-        }
+    if (function == 2 || function == 3) {
+        /* With TAO/SAO the selected Multi-session bits determine whether
+           closing the session leaves another invisible track. Preserve the
+           appendable default for callers that never select a write page. */
+        uint8_t write_type = s_scsi.write_page[2] & 0x0F;
+        uint8_t multisession = s_scsi.write_page[3] >> 6;
+        bool close_selected = s_scsi.write_page_selected && (write_type == 1 || write_type == 2);
+        bool has_recording = m->session_open && m->data_lba > m->track_start;
+        bool finalize = function == 3 || (has_recording && close_selected && multisession < 2);
+        if (!media_close_session(finalize)) return fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
+        if (finalize) s_scsi.features_changed = true;
         return 0;
     }
     return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
@@ -1201,7 +1216,7 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         return (int32_t)n;
     }
     case OP_READ_TOC:
-        return read_toc(cdb, buf);
+        return read_toc(cdb, buf, cap);
     case OP_READ_HEADER: {
         if (require_media() < 0) return -1;
         uint32_t lba = util_be32(cdb + 2);
@@ -1244,10 +1259,11 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         if (!m->writable || m->write_protected) {
             return fail(SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0);
         }
-        if (reserved && (uint64_t)m->data_lba + reserved > m->capacity_lba) {
+        if ((!m->formatted && !has_next_track(m) && !m->session_open) ||
+            (uint64_t)m->nwa + reserved > m->capacity_lba) {
             return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
         }
-        if (!media_reserve_track(m->data_lba, reserved)) {
+        if (!media_reserve_track(m->nwa, reserved)) {
             return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
         }
         return 0;
@@ -1355,6 +1371,7 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
         if (!data || len < header) return fail(SENSE_ILLEGAL_REQUEST, 0x1A, 0);
         uint32_t offset = header + (ten ? util_be16(data + 6) : data[3]);
         if (offset > len) return fail(SENSE_ILLEGAL_REQUEST, 0x1A, 0);
+        bool write_page_selected = s_scsi.write_page_selected;
         uint8_t selected[sizeof(default_write_page)];
         memcpy(selected, s_scsi.write_page, sizeof(selected));
         while (offset < len) {
@@ -1364,6 +1381,10 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
             if ((page[0] & 0x3F) == 0x05) {
                 if (page[1] + 2u > sizeof(selected))
                     return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+                if (page[1] >= 2) {
+                    if ((page[3] >> 6) == 2) return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+                    write_page_selected = true;
+                }
                 for (unsigned i = 2; i < page[1] + 2u; i++) {
                     selected[i] = (page[i] & write_page_mask[i]) |
                                   (selected[i] & ~write_page_mask[i]);
@@ -1372,6 +1393,7 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
             offset += page[1] + 2u;
         }
         memcpy(s_scsi.write_page, selected, sizeof(selected));
+        s_scsi.write_page_selected = write_page_selected;
         return 0;
     }
     return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0);
