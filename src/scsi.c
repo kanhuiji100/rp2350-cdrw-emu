@@ -45,6 +45,7 @@
 #define OP_GET_PERFORMANCE 0xAC
 #define OP_READ_DISC_STRUCTURE 0xAD
 #define OP_VERIFY_12 0xAF
+#define OP_SET_STREAMING 0xB6
 #define OP_SET_CD_SPEED 0xBB
 #define OP_MECHANISM_STATUS 0xBD
 #define OP_READ_CD 0xBE
@@ -74,12 +75,14 @@
 #define FEATURE_INCREMENTAL_WRITE 0x0021
 #define FEATURE_FORMATTABLE 0x0023
 #define FEATURE_RESTRICTED_OVERWRITE 0x0026
-#define FEATURE_CDRW_CAV 0x0027
 #define FEATURE_CD_MASTERING 0x002E
 #define FEATURE_TRACK_AT_ONCE 0x002D
 
 #define PROFILE_CDROM 0x0008
 #define PROFILE_CDRW 0x000A
+
+#define CD_SPEED_KBPS 704u /* Single 4x CLV setting, in MMC kB/s. */
+#define ATIP_SPECIAL_INFO_1 0xC1 /* Standard-speed CD-RW, 2x OPC reference. */
 
 /* MMC page 05h. Packet size and audio pause are big-endian. */
 static const uint8_t default_write_page[52] = {
@@ -102,8 +105,6 @@ typedef struct {
     bool write_page_selected;
     uint8_t event_code;
     uint8_t write_page[sizeof(default_write_page)];
-    uint16_t read_speed_kbs;
-    uint16_t write_speed_kbs;
     char serial[24];
 } scsi_state_t;
 
@@ -173,8 +174,6 @@ static int32_t require_media(void)
 void scsi_init(void)
 {
     memset(&s_scsi, 0, sizeof(s_scsi));
-    s_scsi.read_speed_kbs = 4 * 176;
-    s_scsi.write_speed_kbs = 4 * 176;
     memcpy(s_scsi.write_page, default_write_page, sizeof(default_write_page));
     util_safe_copy(s_scsi.serial, sizeof(s_scsi.serial), "RP2350CDRW0001");
 }
@@ -462,25 +461,21 @@ static void put_mode_page(uint8_t *buf, uint32_t *len, uint8_t page, uint8_t pc)
     }
     case 0x2A: {
         p[0] = 0x2A;
-        p[1] = 0x1C; /* 28 bytes */
-        memset(p + 2, 0, 28);
+        p[1] = 34; /* fixed fields and one 4-byte write speed descriptor */
+        memset(p + 2, 0, p[1]);
         p[2] = 0x07; /* CD-R read, CD-RW read, Method 2 */
         p[3] = (m->present && m->writable && !m->write_protected) ? 0x02 : 0x00;
         p[4] = 0x40; /* reads multisession CDs */
         p[6] = 0x29; /* tray, eject, lock */
-        p[8] = (uint8_t)(s_scsi.read_speed_kbs >> 8);
-        p[9] = (uint8_t)s_scsi.read_speed_kbs;
-        p[12] = 0;
-        p[13] = 2; /* 2 KiB buffer */
-        p[14] = (uint8_t)(s_scsi.read_speed_kbs >> 8);
-        p[15] = (uint8_t)s_scsi.read_speed_kbs;
-        p[16] = (uint8_t)(s_scsi.write_speed_kbs >> 8);
-        p[17] = (uint8_t)s_scsi.write_speed_kbs;
-        p[18] = (uint8_t)(s_scsi.write_speed_kbs >> 8);
-        p[19] = (uint8_t)s_scsi.write_speed_kbs;
-        p[28] = (uint8_t)(s_scsi.write_speed_kbs >> 8);
-        p[29] = (uint8_t)s_scsi.write_speed_kbs;
-        *len += 30;
+        util_put_be16(p + 8, CD_SPEED_KBPS);  /* legacy maximum read speed */
+        util_put_be16(p + 12, 2);             /* 2 KiB buffer */
+        util_put_be16(p + 14, CD_SPEED_KBPS); /* legacy current read speed */
+        util_put_be16(p + 18, CD_SPEED_KBPS); /* legacy maximum write speed */
+        util_put_be16(p + 20, CD_SPEED_KBPS); /* legacy current write speed */
+        util_put_be16(p + 28, CD_SPEED_KBPS); /* current write speed, CLV */
+        util_put_be16(p + 30, 1);
+        util_put_be16(p + 34, CD_SPEED_KBPS); /* descriptor: CLV, 4x */
+        *len += 2 + p[1];
         break;
     }
     default:
@@ -698,9 +693,6 @@ static int32_t get_configuration(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
     if (WANT(FEATURE_RESTRICTED_OVERWRITE, packet)) {
         feature_begin(body, &len, FEATURE_RESTRICTED_OVERWRITE, 0, false, packet, 0);
     }
-    if (WANT(FEATURE_CDRW_CAV, writable)) {
-        feature_begin(body, &len, FEATURE_CDRW_CAV, 0, false, writable, 4);
-    }
     if (WANT(FEATURE_TRACK_AT_ONCE, sequential)) {
         feature_begin(body, &len, FEATURE_TRACK_AT_ONCE, 2, false, sequential, 4);
         uint8_t *p = body + len - 4;
@@ -900,7 +892,7 @@ static void full_toc_session(toc_reply_t *reply, const media_status_t *m, uint8_
         toc_append(reply, entry, sizeof(entry));
         if (session == 1) {
             /* C0 exists only in the first multisession lead-in. */
-            const uint8_t c0[11] = {1, 0x54, 0, 0xC0, 0xC2, 0x40, 0xC4, 0, 97, 26, 50};
+            const uint8_t c0[11] = {1, 0x54, 0, 0xC0, ATIP_SPECIAL_INFO_1, 0x40, 0xC4, 0, 97, 26, 50};
             toc_append(reply, c0, sizeof(c0));
         }
     }
@@ -954,7 +946,10 @@ static int32_t read_toc(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
             }
         }
     } else if (format == 4 && m->kind == MEDIA_KIND_CDRW) {
-        uint8_t atip[28] = {0xC2, 0x40, 0xC4, 0, 97, 26, 50};
+        /* Orange Book III vol. 1: standard-speed media span 1x to 4x.
+           A1 has L=000, H=0010. The drive selects only 4x on this medium. */
+        uint8_t atip[28] = {ATIP_SPECIAL_INFO_1, 0x40, 0xC4, 0, 97, 26, 50,
+                            [12] = 0x02, [14] = 0x80};
         util_format_lba_msf(m->nominal_lba ? m->nominal_lba : m->capacity_lba, atip + 8);
         toc_append(&reply, atip, sizeof(atip));
     } else if (format != 3) {
@@ -1018,17 +1013,62 @@ static int32_t mechanism_status(uint8_t *buf)
     return 8;
 }
 
-static int32_t read_capacity(uint8_t *buf)
+static uint32_t read_capacity_blocks(const media_status_t *m)
 {
-    const media_status_t *m = media_get();
-    if (require_media() < 0) return -1;
-    memset(buf, 0, 8);
     /* A recorded sequential CD has a readable extent and a separate writable
        capacity. Retain nominal capacity for the blank-disc Explorer dialog. */
-    uint32_t blocks = !m->formatted && m->data_lba ? m->data_lba : m->capacity_lba;
+    return !m->formatted && m->data_lba ? m->data_lba : m->capacity_lba;
+}
+
+static int32_t read_capacity(uint8_t *buf)
+{
+    if (require_media() < 0) return -1;
+    memset(buf, 0, 8);
+    uint32_t blocks = read_capacity_blocks(media_get());
     util_put_be32(buf, blocks ? blocks - 1 : 0);
     util_put_be32(buf + 4, SCSI_SECTOR_SIZE);
     return 8;
+}
+
+static int32_t get_performance(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
+{
+    const media_status_t *m = media_get();
+    uint32_t blocks = m->present ? read_capacity_blocks(m) : media_default_capacity_lba();
+    uint8_t response[24] = {0};
+    uint32_t len = 8;
+    if (cdb[10] == 0) {
+        bool write = (cdb[1] & 4) != 0;
+        uint8_t except = cdb[1] & 3;
+        if ((cdb[1] & 0xF8) != 0x10 || except == 3)
+            return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        response[4] = (write ? 2 : 0) | (except ? 1 : 0);
+        if (write && m->present)
+            blocks = m->writable && !m->write_protected ? m->capacity_lba : 0;
+        /* The nominal extent starts at zero. Starting LBA only filters
+           exception locations (Except=01b), and this CLV model has none. */
+        if (!except && blocks) {
+            util_put_be32(response + 12, CD_SPEED_KBPS);
+            util_put_be32(response + 16, blocks - 1);
+            util_put_be32(response + 20, CD_SPEED_KBPS);
+            len = sizeof(response);
+        }
+    } else if (cdb[10] == 3 && cdb[1] == 0) {
+        /* Report the drive maximum even without recordable media. End LBA
+           matches READ CAPACITY for mounted media (MMC-5 6.8.3.5). */
+        if (blocks) {
+            util_put_be32(response + 12, blocks - 1);
+            util_put_be32(response + 16, CD_SPEED_KBPS);
+            util_put_be32(response + 20, CD_SPEED_KBPS);
+            len = sizeof(response);
+        }
+    } else {
+        return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+    }
+    util_put_be32(response, len - 4); /* full length even on a header-only probe */
+    if (!util_be16(cdb + 8)) len = 8;
+    if (len > cap) len = cap;
+    if (len) memcpy(buf, response, len);
+    return (int32_t)len;
 }
 
 static uint32_t full_format_limit(const media_status_t *m)
@@ -1141,6 +1181,26 @@ static int32_t format_unit(const uint8_t *cdb, const uint8_t *data, uint32_t len
          data ? data[2] : 0, data ? data[3] : 0, data ? data[4] : 0,
          data ? data[5] : 0);
     return start_operation(MEDIA_FORMATTING, blocks, data && (data[1] & 0x02));
+}
+
+static bool matches_streaming_rate(const uint8_t *rate)
+{
+    uint32_t kilobytes = util_be32(rate);
+    uint32_t milliseconds = util_be32(rate + 4);
+    return (uint64_t)kilobytes * 1000 == (uint64_t)CD_SPEED_KBPS * milliseconds;
+}
+
+static int32_t set_streaming(const uint8_t *cdb, const uint8_t *data, uint32_t len)
+{
+    if (cdb[8]) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+    if (len != util_be16(cdb + 9) || (len && (!data || len != 28)))
+        return fail(SENSE_ILLEGAL_REQUEST, 0x1A, 0);
+    if (!len || (data[0] & 4)) return 0; /* restore drive defaults */
+    if ((data[0] & 0x18) || util_be32(data + 4) > util_be32(data + 8))
+        return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+    if ((data[0] & 2) && (!matches_streaming_rate(data + 12) || !matches_streaming_rate(data + 20)))
+        return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+    return 0; /* With Exact clear, the one CLV setting is the closest match. */
 }
 
 static int32_t start_stop(const uint8_t *cdb)
@@ -1322,21 +1382,11 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         return 0;
     case 0xA7: /* SET READ AHEAD */
         return 0;
-    case 0xB6: /* SET STREAMING (parameter list handled as a no-op) */
-        return 0;
-    case OP_SET_CD_SPEED: {
-        uint16_t read_speed = util_be16(cdb + 2);
-        uint16_t write_speed = util_be16(cdb + 4);
-        if (read_speed) {
-            if (read_speed > 8 * 176) read_speed = 8 * 176;
-            s_scsi.read_speed_kbs = read_speed;
-        }
-        if (write_speed) {
-            if (write_speed > 4 * 176) write_speed = 4 * 176;
-            s_scsi.write_speed_kbs = write_speed;
-        }
-        return 0;
-    }
+    case OP_SET_STREAMING:
+        return set_streaming(cdb, NULL, 0);
+    case OP_SET_CD_SPEED:
+        if (cdb[1]) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
+        return 0; /* All speed preferences select the single supported CLV rate. */
     case OP_READ_BUFFER_CAPACITY:
         memset(buf, 0, 12);
         /* Length of the following structure, including its reserved bytes. */
@@ -1356,24 +1406,8 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         if (require_media() < 0) return -1;
         /* No DVD/BD disc structures on either supported CD profile. */
         return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
-    case OP_GET_PERFORMANCE: {
-        const media_status_t *m = media_get();
-        uint8_t type = cdb[10];
-        if (type == 0x03 && m->present) {
-            /* Write Speed Descriptor: 4x CLV, 16-byte descriptor. */
-            uint32_t len = 8 + 16;
-            memset(buf, 0, len);
-            util_put_be32(buf, 20); /* data length following this field */
-            uint8_t *p = buf + 8;
-            p[0] = 0x00; /* CLV, exact, no MRW */
-            util_put_be32(p + 4, m->capacity_lba ? m->capacity_lba - 1 : 0);
-            util_put_be32(p + 8, s_scsi.read_speed_kbs);
-            util_put_be32(p + 12, s_scsi.write_speed_kbs);
-            return (int32_t)len;
-        }
-        memset(buf, 0, 8);
-        return 8;
-    }
+    case OP_GET_PERFORMANCE:
+        return get_performance(cdb, buf, cap);
     case OP_READ_10:
     case OP_READ_12:
     case OP_READ_CD:
@@ -1405,11 +1439,7 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
         LOGF("SCSI: cue sheet accepted (%lu bytes)", (unsigned long)len);
         return 0;
     }
-    if (cdb[0] == 0xB6) { /* SET STREAMING */
-        (void)data;
-        (void)len;
-        return 0;
-    }
+    if (cdb[0] == OP_SET_STREAMING) return set_streaming(cdb, data, len);
     if (cdb[0] == OP_MODE_SELECT_6 || cdb[0] == OP_MODE_SELECT_10) {
         if (len == 0) return 0;
         bool ten = cdb[0] == OP_MODE_SELECT_10;

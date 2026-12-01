@@ -174,10 +174,17 @@ static void test_disc_and_toc(void)
     n = scsi_in_command(cdb, buf, sizeof(buf));
     assert(n == 32);
     assert(util_be16(buf) == 30);
-    assert(buf[4 + 0] == 0xC2);
-    assert(buf[4 + 2] & 0x40);       /* CD-RW */
-    assert(buf[4 + 4] == 97);        /* ATIP lead-in minute */
-    assert(buf[4 + 8] == 79);        /* max lead-out minute */
+    assert(buf[4] == 0xC1);              /* 2x OPC reference for standard CD-RW */
+    assert(buf[6] == 0xC4);              /* standard CD-RW, A1 Valid */
+    assert(buf[16] == 0x02 && buf[18] == 0x80); /* Orange Book III vol. 1: 1x..4x */
+    assert(memcmp(buf + 8, (uint8_t[]){97, 26, 50}, 3) == 0);
+    assert(memcmp(buf + 12, (uint8_t[]){79, 40, 50}, 3) == 0);
+    g_media.capacity_lba = 295264;        /* formatting preserves nominal ATIP */
+    cdb[1] = 2; cdb[8] = 26;             /* captured 43 02 04 ... 1a */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 26 && util_be16(buf) == 30);
+    assert(buf[16] == 0x02 && memcmp(buf + 12, (uint8_t[]){79, 40, 50}, 3) == 0);
+    cdb[1] = 0; cdb[8] = 32;             /* captured 43 00 04 ... 20 */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 32 && buf[16] == 0x02);
 
     /* Format 3 PMA should be a harmless empty response. */
     cdb[2] = 3;
@@ -208,20 +215,147 @@ static void test_track_info(void)
 static void test_mode_sense(void)
 {
     reset_media();
-    uint8_t cdb[16] = {0x1A, 0, 0x2A, 0, 128, 0};
-    uint8_t buf[512];
-    int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
-    assert(n > 30);
-    assert(buf[0] == n - 1);
-    assert(buf[4] == 0x2A);
-    assert((buf[4 + 3] & 0x02) != 0); /* CD-RW write */
-    assert(util_be16(buf + 4 + 8) == 704);
+    const uint8_t page[36] = {
+        0x2A, 34, 7, 2, 0x40, 0, 0x29, 0,
+        0x02, 0xC0, 0, 0, 0, 2, 0x02, 0xC0,
+        0, 0, 0x02, 0xC0, 0x02, 0xC0, 0, 0,
+        0, 0, 0, 0, 0x02, 0xC0, 0, 1, 0, 0, 0x02, 0xC0
+    };
+    uint8_t cdb[16] = {0x1A, 0, 0x2A, 0, 128};
+    uint8_t buf[160];
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 40 && buf[0] == 39);
+    assert(memcmp(buf + 4, page, sizeof(page)) == 0);
 
-    cdb[0] = 0x5A;
-    cdb[7] = 0; cdb[8] = 128;
-    n = scsi_in_command(cdb, buf, sizeof(buf));
-    assert(n > 30);
-    assert(util_be16(buf) == n - 2);
+    /* Replay the five allocation lengths from the Windows capture. */
+    uint16_t allocations[] = {40, 0xFFF0, 16, 38, 44};
+    cdb[0] = 0x5A; cdb[4] = 0;
+    for (size_t i = 0; i < sizeof(allocations) / sizeof(allocations[0]); i++) {
+        cdb[1] = allocations[i] == 44 ? 0 : 8;
+        util_put_be16(cdb + 7, allocations[i]);
+        int32_t n = allocations[i] < 44 ? allocations[i] : 44;
+        memset(buf, 0xA5, sizeof(buf));
+        assert(scsi_in_command(cdb, buf, sizeof(buf)) == n && util_be16(buf) == 42);
+        assert(memcmp(buf + 8, page, n - 8) == 0 && buf[n] == 0xA5);
+    }
+    cdb[2] = 0x6A; /* changeable mask: page 2Ah is read-only */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 44);
+    assert(buf[9] == 34 && memcmp(buf + 10, (uint8_t[34]){0}, 34) == 0);
+    cdb[2] = 0x3F;
+    cdb[8] = sizeof(buf);
+    int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
+    assert(n == 144 && util_be16(buf) == 142);
+    assert(memcmp(buf + 92, page, sizeof(page)) == 0 && buf[128] == 0x30);
+
+    uint8_t cav[16] = {0x46, 2, 0, 0x27, [8] = 16};
+    assert(scsi_in_command(cav, buf, sizeof(buf)) == 8); /* no CAV write feature */
+}
+
+static void test_get_performance(void)
+{
+    reset_media();
+    /* Distinct GET PERFORMANCE CDBs from the capture. Max counts are BE16. */
+    const uint8_t queries[][16] = {
+        {0xAC, 0x14, [9] = 200}, {0xAC, 0, [9] = 200, 3},
+        {0xAC, 0, [9] = 32, 3}, {0xAC, 0x14, [9] = 10}, {0xAC, 0x10, [9] = 10}
+    };
+    uint8_t buf[25];
+    uint8_t cdb[16];
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        memcpy(cdb, queries[i], sizeof(cdb));
+        uint8_t expected[24] = {[3] = 20, [22] = 2, 0xC0};
+        if (cdb[10] == 3) {
+            util_put_be32(expected + 12, 358399);
+            util_put_be32(expected + 16, 704);
+        } else {
+            expected[4] = cdb[1] == 0x14 ? 2 : 0;
+            util_put_be32(expected + 12, 704);
+            util_put_be32(expected + 16, 358399);
+        }
+        assert(scsi_in_command(cdb, NULL, 0) == 0);
+        for (int cap = 0; cap <= 24; cap++) {
+            memset(buf, 0xA5, sizeof(buf));
+            assert(scsi_in_command(cdb, buf, cap) == cap && buf[cap] == 0xA5);
+            assert(memcmp(buf, expected, cap) == 0);
+        }
+        cdb[9] = 0;
+        memset(buf, 0xA5, sizeof(buf));
+        assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[8] == 0xA5);
+        assert(memcmp(buf, expected, 8) == 0); /* full available length remains 20 */
+        cdb[8] = 1; /* max=256 */
+        util_put_be32(cdb + 2, UINT32_MAX); /* nominal and type 03h ignore Starting LBA */
+        assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && memcmp(buf, expected, 24) == 0);
+    }
+    for (int except = 1; except <= 2; except++) {
+        cdb[1] = 0x14 | except;
+        assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[4] == 3 && util_be32(buf) == 4);
+    }
+    cdb[1] = 0x17;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) < 0 && scsi_get_sense()->asc == 0x24);
+    cdb[1] = 0; /* reserved tolerance for type 00h */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) < 0 && scsi_get_sense()->asc == 0x24);
+    cdb[10] = 0xFF;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) < 0 && scsi_get_sense()->asc == 0x24);
+
+    g_media.blank = false;
+    g_media.data_lba = 726; /* closed Mastered session on appendable media */
+    memcpy(cdb, queries[0], sizeof(cdb));
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 16) == 358399);
+    cdb[1] = 0x10;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 16) == 725);
+    cdb[1] = 0; cdb[10] = 3;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 12) == 725);
+    g_media.formatted = true; g_media.capacity_lba = 295264;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 12) == 295263);
+    cdb[1] = 0x14; cdb[10] = 0;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 16) == 295263);
+    g_media.write_protected = true;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && util_be32(buf) == 4);
+    g_media.writable = false; g_media.kind = MEDIA_KIND_ISO;
+    cdb[1] = 0; cdb[10] = 3;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 20) == 704);
+    cdb[1] = 0x14; cdb[10] = 0;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[4] == 2 && util_be32(buf) == 4);
+    g_media.present = false; /* fastest supported medium when the tray is empty */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 16) == 358399);
+    cdb[1] = 0; cdb[10] = 3;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 24 && util_be32(buf + 12) == 358399);
+}
+
+static void test_set_speed(void)
+{
+    reset_media();
+    uint8_t speed[16] = {0xBB, 0, 2, 0xC0, 0xFF, 0xFF}; /* captured SET CD SPEED */
+    uint8_t streaming[16] = {0xB6, [10] = 28};
+    uint8_t params[28] = { /* captured SET STREAMING, full disc, both rates 704 kB/1000 ms */
+        [8] = 0xFF, 0xFF, 0xFF, 0xFF, [14] = 2, 0xC0, [18] = 3, 0xE8,
+        [22] = 2, 0xC0, [26] = 3, 0xE8
+    };
+    assert(scsi_out_command(streaming, params, sizeof(params)) == 0);
+    assert(scsi_in_command(speed, NULL, 0) == 0);
+    util_put_be16(speed + 2, 0xFFFF); util_put_be16(speed + 4, 176);
+    assert(scsi_in_command(speed, NULL, 0) == 0);
+    speed[1] = 1; /* pure CAV */
+    assert(scsi_in_command(speed, NULL, 0) < 0 && scsi_get_sense()->asc == 0x24);
+    params[0] = 2; /* Exact */
+    assert(scsi_out_command(streaming, params, sizeof(params)) == 0);
+    util_put_be32(params + 20, 176);
+    assert(scsi_out_command(streaming, params, sizeof(params)) < 0 && scsi_get_sense()->asc == 0x26);
+    params[0] = 0;
+    assert(scsi_out_command(streaming, params, sizeof(params)) == 0);
+    params[0] = 8; /* pure CAV */
+    assert(scsi_out_command(streaming, params, sizeof(params)) < 0 && scsi_get_sense()->asc == 0x26);
+    params[0] |= 4; /* RDD ignores the remaining descriptor fields */
+    assert(scsi_out_command(streaming, params, sizeof(params)) == 0);
+    assert(scsi_out_command(streaming, params, 27) < 0 && scsi_get_sense()->asc == 0x1A);
+    streaming[10] = 0;
+    assert(scsi_in_command(streaming, NULL, 0) == 0);
+    uint8_t mode[16] = {0x5A, 0, 0x2A, [8] = 44};
+    uint8_t buf[44];
+    assert(scsi_in_command(mode, buf, sizeof(buf)) == 44);
+    assert(util_be16(buf + 22) == 704 && util_be16(buf + 28) == 704 && util_be16(buf + 36) == 704);
+    uint8_t performance[16] = {0xAC, 0, [9] = 32, 3};
+    assert(scsi_in_command(performance, buf, sizeof(buf)) == 24);
+    assert(util_be32(buf + 16) == 704 && util_be32(buf + 20) == 704);
 }
 
 static void test_config_during_ua(void)
@@ -571,7 +705,7 @@ static void test_appendable_disc_queries(void)
     const uint8_t *b0 = buf + 4 + 4 * 11;
     assert(b0[0] == 1 && b0[1] == 0x54 && b0[2] == 0 && b0[3] == 0xB0);
     assert(b0[4] == 0 && b0[5] == 11 && b0[6] == 51);
-    assert(b0[11 + 3] == 0xC0);
+    assert(b0[11 + 3] == 0xC0 && b0[11 + 4] == 0xC1); /* mirrors ATIP reference speed */
     assert(buf[4 + 6 * 11] == 2 && buf[4 + 6 * 11 + 8] == 2);
     toc[6] = 2;
     assert(scsi_in_command(toc, buf, sizeof(buf)) == 59);
@@ -615,6 +749,8 @@ int main(void)
     test_disc_and_toc();
     test_track_info();
     test_mode_sense();
+    test_get_performance();
+    test_set_speed();
     test_config_during_ua();
     test_write_params_and_ua();
     test_event();
