@@ -14,6 +14,7 @@ typedef struct {
 } scsi_sense_t;
 
 void scsi_init(void);
+void scsi_task(void); /* advance a pending IMMED operation between USB polls */
 void scsi_bot_reset(void);
 
 /* Data-in commands, including zero-data commands.  Returns the number of

@@ -28,6 +28,7 @@ enum {
     CDRW_META_FLAG_SESSION_OPEN = 1u << 2,
     CDRW_META_FLAG_WRITE_PROTECTED = 1u << 3,
     CDRW_META_FLAG_FORMATTED = 1u << 4,
+    CDRW_META_FLAG_REINITIALIZE = 1u << 5, /* interrupted FORMAT/BLANK */
 };
 
 typedef struct __attribute__((packed)) {

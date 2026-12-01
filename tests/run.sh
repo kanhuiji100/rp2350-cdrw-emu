@@ -17,7 +17,7 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -DCDRW_HOST_TEST \
 python3 tests/test_tool.py
 
 cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -DCDRW_HOST_TEST \
-    -Itests/host -Isrc -Ithird_party/fatfs \
+    -Isrc -Ithird_party/fatfs \
     tests/fatfs_smoke.c src/scsi.c src/media.c src/storage.c src/util.c \
     third_party/fatfs/ff.c third_party/fatfs/ffunicode.c \
     -o build-host/fatfs_smoke

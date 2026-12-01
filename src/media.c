@@ -3,8 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "pico/time.h"
-
 #include "debug_log.h"
 #include "ff.h"
 #include "media_meta.h"
@@ -23,22 +21,18 @@ static char s_reload_path[MEDIA_PATH_MAX];
 static bool s_meta_dirty;
 static uint8_t s_scratch[MEDIA_SECTOR_SIZE];
 static uint8_t s_decode[DECODE_BATCH * MEDIA_SECTOR_SIZE];
-static uint64_t s_format_until_ms;
-static uint64_t s_erase_until_ms;
+static media_operation_t s_operation;
+static uint32_t s_operation_capacity;
+static uint32_t s_cleared_bytes;
 
-static uint64_t mono_ms(void)
+media_operation_t media_operation(void)
 {
-    return time_us_64() / 1000u;
+    return s_operation;
 }
 
-bool media_is_formatting(void)
+static bool operation_active(void)
 {
-    return s_format_until_ms != 0 && mono_ms() < s_format_until_ms;
-}
-
-bool media_is_erasing(void)
-{
-    return s_erase_until_ms != 0 && mono_ms() < s_erase_until_ms;
+    return s_operation == MEDIA_FORMATTING || s_operation == MEDIA_ERASING;
 }
 
 static bool seek_file(FSIZE_t offset)
@@ -126,6 +120,7 @@ static bool decode_meta(size_t size)
         return false;
     }
 
+    if (meta.flags & CDRW_META_FLAG_REINITIALIZE) s_operation = MEDIA_FORMAT_ERROR;
     s_status.capacity_lba = meta.capacity_lba;
     s_status.blank = (meta.flags & CDRW_META_FLAG_BLANK) != 0;
     s_status.formatted = (meta.flags & CDRW_META_FLAG_FORMATTED) != 0;
@@ -259,8 +254,7 @@ static void close_file(void)
         f_close(&s_file);
         s_file_open = false;
     }
-    s_format_until_ms = 0;
-    s_erase_until_ms = 0;
+    s_operation = MEDIA_IDLE;
 }
 
 bool media_init(void)
@@ -302,7 +296,7 @@ static bool load_image(const char *path, bool new_blank)
         return false;
     }
 
-    if (s_file_open && !media_sync()) {
+    if (s_file_open && s_operation != MEDIA_FORMAT_ERROR && !media_sync()) {
         return false;
     }
     close_file();
@@ -396,7 +390,7 @@ bool media_reload(void)
 
 bool media_eject(void)
 {
-    if (!s_status.present || !media_sync()) {
+    if (!s_status.present || (s_operation != MEDIA_FORMAT_ERROR && !media_sync())) {
         return false;
     }
     close_file();
@@ -419,7 +413,7 @@ static bool meta_write_for_current(void)
     memset(&meta, 0, sizeof(meta));
     memcpy(meta.magic, CDRW_META_MAGIC, 8);
     meta.version = CDRW_META_VERSION;
-    meta.flags = 0;
+    meta.flags = s_operation == MEDIA_IDLE ? 0 : CDRW_META_FLAG_REINITIALIZE;
     if (s_status.blank) meta.flags |= CDRW_META_FLAG_BLANK;
     if (s_status.formatted) meta.flags |= CDRW_META_FLAG_FORMATTED;
     if (s_status.complete) meta.flags |= CDRW_META_FLAG_COMPLETE;
@@ -468,7 +462,7 @@ bool media_save_meta(void)
 
 bool media_sync(void)
 {
-    if (!s_file_open || f_sync(&s_file) != FR_OK) {
+    if (!s_file_open || s_operation != MEDIA_IDLE || f_sync(&s_file) != FR_OK) {
         return false;
     }
     return s_status.kind != MEDIA_KIND_CDRW || !s_meta_dirty || media_save_meta();
@@ -507,7 +501,7 @@ bool media_new_blank(char *out_path, size_t out_path_size)
 
 bool media_can_write(uint32_t lba, uint32_t blocks)
 {
-    if (!s_status.present || !s_status.writable || s_status.write_protected) {
+    if (s_operation != MEDIA_IDLE || !s_status.present || !s_status.writable || s_status.write_protected) {
         return false;
     }
     if (!blocks || (uint64_t)lba + blocks > s_status.capacity_lba) return false;
@@ -523,7 +517,7 @@ bool media_can_write(uint32_t lba, uint32_t blocks)
 
 bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks)
 {
-    if (!s_status.present || !dst || blocks == 0) {
+    if (s_operation != MEDIA_IDLE || !s_status.present || !dst || blocks == 0) {
         return false;
     }
     if ((uint64_t)lba + blocks > s_status.capacity_lba) {
@@ -651,76 +645,74 @@ bool media_write_raw_blocks(uint32_t lba, const void *src, uint32_t blocks,
     return true;
 }
 
-bool media_blank(void)
+bool media_start_operation(media_operation_t op, uint32_t blocks)
 {
-    if (!s_status.present || !s_status.writable || s_status.write_protected) {
+    if ((op != MEDIA_FORMATTING && op != MEDIA_ERASING) || operation_active() ||
+        !s_file_open || !s_status.present || !s_status.writable || s_status.write_protected) return false;
+    uint32_t target = op == MEDIA_ERASING ? s_status.nominal_lba : blocks;
+    if (!target) target = s_status.capacity_lba;
+    if (!target || target > s_status.nominal_lba) return false;
+    /* Keep an interrupted image identifiable even after the board loses power. */
+    s_operation = op;
+    if (!media_save_meta()) {
+        s_operation = MEDIA_FORMAT_ERROR;
         return false;
     }
-    if (!s_file_open) {
-        return false;
+    s_operation_capacity = target;
+    s_cleared_bytes = 0;
+    return true;
+}
+
+void media_step_operation(void)
+{
+    if (!operation_active()) return;
+    storage_clear_result_t result = storage_clear_edges_step(&s_file,
+        (uint64_t)s_operation_capacity * MEDIA_SECTOR_SIZE, &s_cleared_bytes);
+    if (result == STORAGE_CLEAR_MORE) return;
+    if (result == STORAGE_CLEAR_ERROR) {
+        s_operation = MEDIA_FORMAT_ERROR;
+        LOGF("media: failed to clear/sync image edges");
+        return;
     }
-    uint32_t capacity = s_status.nominal_lba ? s_status.nominal_lba : s_status.capacity_lba;
-    if (!storage_zero_file_edges(&s_file, (uint64_t)capacity * MEDIA_SECTOR_SIZE)) {
-        LOGF("media: erase zero failed");
-        return false;
-    }
-    s_status.capacity_lba = capacity;
-    s_status.blank = true;
-    s_status.formatted = false;
-    s_status.complete = false;
+
+    bool formatted = s_operation == MEDIA_FORMATTING;
+    s_status.capacity_lba = s_operation_capacity;
+    s_status.blank = !formatted;
+    s_status.formatted = formatted;
+    s_status.complete = formatted;
     s_status.session_open = false;
     s_status.data_lba = 0;
     s_status.nwa = 0;
     s_status.track_start = 0;
-    s_status.session_count = 0;
+    s_status.session_count = formatted ? 1 : 0;
     memset(s_status.session_starts, 0, sizeof(s_status.session_starts));
     s_meta_dirty = true;
-    if (!media_save_meta()) {
-        return false;
-    }
-    s_format_until_ms = 0;
-    s_erase_until_ms = mono_ms() + 31000u;
-    LOGF("media: blank");
-    return true;
+    s_operation = MEDIA_IDLE;
+    if (!media_save_meta()) s_operation = MEDIA_FORMAT_ERROR;
+    LOGF("media: %s cap=%lu status=%d", formatted ? "format" : "blank",
+         (unsigned long)s_operation_capacity, (int)s_operation);
+}
+
+static bool run_operation(media_operation_t op, uint32_t blocks)
+{
+    if (!media_start_operation(op, blocks)) return false;
+    while (operation_active()) media_step_operation();
+    return s_operation == MEDIA_IDLE;
+}
+
+bool media_blank(void)
+{
+    return run_operation(MEDIA_ERASING, 0);
+}
+
+bool media_format_capacity(uint32_t blocks)
+{
+    return run_operation(MEDIA_FORMATTING, blocks);
 }
 
 bool media_format(void)
 {
     return media_format_capacity(0);
-}
-
-bool media_format_capacity(uint32_t blocks)
-{
-    if (!s_status.present || !s_status.writable || s_status.write_protected) {
-        return false;
-    }
-    if (!s_file_open) {
-        return false;
-    }
-    uint32_t target = blocks ? blocks : s_status.capacity_lba;
-    if (!target || target > s_status.nominal_lba) return false;
-    if (!storage_zero_file_edges(&s_file, (uint64_t)target * MEDIA_SECTOR_SIZE)) {
-        LOGF("media: format zero failed");
-        return false;
-    }
-    s_status.capacity_lba = target;
-    s_status.blank = false;
-    s_status.formatted = true;
-    s_status.complete = true;
-    s_status.session_open = false;
-    s_status.data_lba = 0;
-    s_status.nwa = 0;
-    s_status.track_start = 0;
-    s_status.session_count = 1;
-    memset(s_status.session_starts, 0, sizeof(s_status.session_starts));
-    s_meta_dirty = true;
-    if (!media_save_meta()) {
-        return false;
-    }
-    s_erase_until_ms = 0;
-    s_format_until_ms = mono_ms() + 600000u;
-    LOGF("media: CD-RW formatted complete cap=%lu", (unsigned long)target);
-    return true;
 }
 
 bool media_is_formatted(void)
@@ -730,7 +722,7 @@ bool media_is_formatted(void)
 
 bool media_close_session(bool finalize)
 {
-    if (!s_status.present || !s_status.writable || s_status.write_protected) return false;
+    if (s_operation != MEDIA_IDLE || !s_status.present || !s_status.writable || s_status.write_protected) return false;
     if (s_status.session_open) {
         if (s_status.track_start == s_status.data_lba) {
             /* A reservation closed before its first WRITE created no recorded track. */
@@ -752,7 +744,7 @@ bool media_close_session(bool finalize)
 
 bool media_reserve_track(uint32_t lba, uint32_t blocks)
 {
-    if (!s_status.present || !s_status.writable || s_status.write_protected ||
+    if (s_operation != MEDIA_IDLE || !s_status.present || !s_status.writable || s_status.write_protected ||
         (uint64_t)lba + blocks > s_status.capacity_lba) return false;
     /* A formatted disc already has its fixed-packet track. */
     if (s_status.formatted) return true;

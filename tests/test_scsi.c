@@ -7,7 +7,7 @@
 #include "util.h"
 
 static media_status_t g_media;
-static bool g_formatting;
+static media_operation_t g_operation;
 static bool g_finalize;
 
 const media_status_t *media_get(void) { return &g_media; }
@@ -25,17 +25,20 @@ bool media_write_blocks(uint32_t l, const void *s, uint32_t b) { (void)l; (void)
 bool media_write_raw_blocks(uint32_t l, const void *s, uint32_t b, uint32_t z) { (void)l; (void)s; (void)b; (void)z; return true; }
 bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
-bool media_format_capacity(uint32_t blocks)
+bool media_start_operation(media_operation_t op, uint32_t blocks)
 {
+    g_operation = op;
     g_media.capacity_lba = blocks ? blocks : g_media.nominal_lba;
-    g_media.blank = false;
-    g_media.session_count = 1;
-    g_media.formatted = g_media.complete = g_formatting = true;
     return true;
 }
-bool media_is_formatted(void) { return false; }
-bool media_is_formatting(void) { return g_formatting; }
-bool media_is_erasing(void) { return false; }
+media_operation_t media_operation(void) { return g_operation; }
+void media_step_operation(void)
+{
+    g_media.formatted = g_media.complete = g_operation == MEDIA_FORMATTING;
+    g_media.blank = !g_media.formatted;
+    g_media.session_count = g_media.formatted ? 1 : 0;
+    g_operation = MEDIA_IDLE;
+}
 bool media_close_session(bool f) { g_finalize = f; return true; }
 bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
 bool media_sync(void) { return true; }
@@ -49,7 +52,7 @@ static void reset_media(void)
     g_media.writable = true;
     g_media.kind = MEDIA_KIND_CDRW;
     g_media.nominal_lba = g_media.capacity_lba = 358400;
-    g_formatting = false;
+    g_operation = MEDIA_IDLE;
     g_media.data_lba = 0;
     g_media.nwa = 0;
     g_media.blank = true;
@@ -387,7 +390,7 @@ static void test_format_to_packet_write(void)
     assert(scsi_out_command(format, params, sizeof(params) - 1) < 0);
     params[8] = 0x44; /* Grow Last Session cannot be executed as a full format. */
     assert(scsi_out_command(format, params, sizeof(params)) < 0);
-    assert(scsi_get_sense()->asc == 0x26 && g_media.blank && !g_formatting);
+    assert(scsi_get_sense()->asc == 0x26 && g_media.blank && g_operation == MEDIA_IDLE);
     params[8] = 0x40;
     util_put_be32(params + 4, 295265);
     assert(scsi_out_command(format, params, sizeof(params)) < 0 && g_media.blank);
@@ -398,7 +401,7 @@ static void test_format_to_packet_write(void)
     assert(scsi_in_command(tur, buf, sizeof(buf)) < 0 && scsi_get_sense()->ascq == 4);
     assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 6 && buf[4] == 1);
     assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[4] == 0 && buf[5] == 2);
-    g_formatting = false;
+    scsi_task();
     assert(scsi_in_command(tur, buf, sizeof(buf)) == 0);
     event[4] = 0x10; /* media-only poll cannot consume an operational event */
     assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 4 && buf[4] == 0);

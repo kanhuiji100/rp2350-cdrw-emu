@@ -33,6 +33,7 @@ FLAG_COMPLETE = 1 << 1
 FLAG_SESSION_OPEN = 1 << 2
 FLAG_WRITE_PROTECTED = 1 << 3
 FLAG_FORMATTED = 1 << 4
+FLAG_REINITIALIZE = 1 << 5
 
 DEFAULT_MB = 700
 
@@ -267,7 +268,10 @@ def print_info(image: Path) -> None:
     print(f"capacity       : {size // SECTOR} sectors ({size / (1024*1024):.1f} MiB)")
     print(f"metadata       : {meta_path(image)}")
     if meta:
-        print(f"meta state     : {'blank' if meta.blank else ('complete' if meta.complete else 'incomplete')}")
+        state = 'blank' if meta.blank else ('complete' if meta.complete else 'incomplete')
+        if meta.flags & FLAG_REINITIALIZE:
+            state = 'format/erase interrupted; reinitialization required'
+        print(f"meta state     : {state}")
         print(f"meta capacity  : {meta.capacity_lba} sectors")
         print(f"lead-out (LBA) : {meta.data_lba}")
         print(f"next writable  : {meta.nwa}")

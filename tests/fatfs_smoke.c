@@ -8,19 +8,13 @@
 #include "diskio.h"
 #include "media.h"
 #include "media_meta.h"
-#include "pico/time.h"
 #include "scsi.h"
 #include "sd_spi.h"
 #include "storage.h"
 #include "util.h"
 
 static FILE *g_img;
-static uint64_t g_now_us;
-
-uint64_t time_us_64(void)
-{
-    return g_now_us;
-}
+static bool g_fail_sync;
 
 bool sd_init(void)
 {
@@ -61,7 +55,7 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)
 {
     (void)pdrv;
     switch (cmd) {
-    case CTRL_SYNC: fflush(g_img); return RES_OK;
+    case CTRL_SYNC: return g_fail_sync || fflush(g_img) != 0 ? RES_ERROR : RES_OK;
     case GET_SECTOR_COUNT:
         *(LBA_t *)buff = 64 * 1024 * 1024 / 512;
         return RES_OK;
@@ -171,18 +165,19 @@ static void test_packet_media(void)
     memset(packet, 0xDE, sizeof(packet));
     assert(media_write_blocks(1024 + PACKET, packet, PACKET));
     assert(scsi_in_command(blank, NULL, 0) == 0);
-    g_now_us = 4294967000ull; /* 296 us before the 32-bit microsecond wrap */
     check_blank();
-    assert(scsi_in_command(tur, NULL, 0) == 0);
+    assert(scsi_in_command(tur, NULL, 0) == 0); /* non-IMMED blank already finished */
     assert(scsi_out_command(format, descriptor, sizeof(descriptor)) == 0);
-    check_formatted(0);
-    assert(media_is_formatting() && !media_is_erasing());
-    g_now_us += 599999000;
-    assert(media_is_formatting());
+    assert(media_operation() == MEDIA_FORMATTING && !media_can_write(0, 1));
     assert(scsi_in_command(tur, NULL, 0) < 0 && scsi_get_sense()->ascq == 0x04);
-    g_now_us += 1000;
-    assert(!media_is_formatting());
-    assert(scsi_in_command(tur, NULL, 0) == 0);
+    assert(!media_eject() && !media_reload());
+    scsi_task(); /* one real SD chunk, USB can service the next poll */
+    assert(media_operation() == MEDIA_FORMATTING && !media_get()->formatted);
+    assert(!write_blocks(32, packet, PACKET) && scsi_get_sense()->key == 2);
+    assert(scsi_in_command(blank, NULL, 0) < 0 && scsi_get_sense()->ascq == 0x04);
+    for (int i = 0; i < 1024 && media_operation() == MEDIA_FORMATTING; i++) scsi_task();
+    assert(media_operation() == MEDIA_IDLE && scsi_in_command(tur, NULL, 0) == 0);
+    check_formatted(0);
     assert(media_reload());
     check_formatted(0);
     memset(actual, 0xAD, sizeof(actual));
@@ -225,16 +220,12 @@ static void test_packet_media(void)
     check_formatted(1024 + PACKET);
     assert(read_sidecar().flags == (CDRW_META_FLAG_FORMATTED | CDRW_META_FLAG_COMPLETE));
 
-    g_now_us = 8589934000ull; /* next 32-bit microsecond wrap */
-    assert(scsi_in_command(blank, NULL, 0) == 0);
-    check_blank();
-    assert(media_is_erasing() && !media_is_formatting());
-    g_now_us += 30999000;
-    assert(media_is_erasing());
+    const uint8_t blank_immed[SCSI_CDB_MAX] = {0xA1, 0x11};
+    assert(scsi_in_command(blank_immed, NULL, 0) == 0 && media_operation() == MEDIA_ERASING);
     assert(scsi_in_command(tur, NULL, 0) < 0 && scsi_get_sense()->ascq == 0x07);
-    g_now_us += 1000;
-    assert(!media_is_erasing());
-    assert(scsi_in_command(tur, NULL, 0) == 0);
+    for (int i = 0; i < 1024 && media_operation() == MEDIA_ERASING; i++) scsi_task();
+    assert(media_operation() == MEDIA_IDLE && scsi_in_command(tur, NULL, 0) == 0);
+    check_blank();
     assert(media_reload());
     check_blank();
     assert(media_read_blocks(1024, actual, PACKET));
@@ -250,14 +241,30 @@ static void test_packet_media(void)
     assert(read_sidecar().capacity_lba == NOMINAL);
 
     assert(media_create_blank("/discs/OTHER.CDR", NOMINAL));
-    assert(media_format());
-    assert(media_is_formatting());
+    assert(media_format() && media_operation() == MEDIA_IDLE);
     assert(media_load(disc_path));
     check_blank();
-    assert(!media_is_formatting());
-    assert(media_blank() && media_is_erasing());
-    assert(media_eject() && !media_is_erasing());
-    assert(media_reload() && !media_is_erasing());
+
+    /* An IMMED acknowledgment precedes disk I/O. A failed final sync must
+       remain observable to TUR and must not deliver a successful change. */
+    assert(scsi_out_command(format, descriptor, sizeof(descriptor)) == 0);
+    g_fail_sync = true;
+    for (int i = 0; i < 1024 && media_operation() == MEDIA_FORMATTING; i++) scsi_task();
+    assert(media_operation() == MEDIA_FORMAT_ERROR);
+    assert(scsi_in_command(tur, NULL, 0) < 0 && scsi_get_sense()->key == 3 && scsi_get_sense()->asc == 0x31);
+    const uint8_t event[SCSI_CDB_MAX] = {0x4A, 1, 0, 0, 0x5A, 0, 0, 0, 8};
+    uint8_t response[8];
+    assert(scsi_in_command(event, response, sizeof(response)) == 8 && response[4] == 0);
+    g_fail_sync = false;
+    assert((read_sidecar().flags & CDRW_META_FLAG_REINITIALIZE) != 0);
+    media_shutdown();
+    storage_deinit();
+    assert(storage_init() && media_init() && media_load(disc_path));
+    assert(media_operation() == MEDIA_FORMAT_ERROR && !media_can_write(0, 1));
+    assert(scsi_in_command(blank, NULL, 0) == 0 && media_operation() == MEDIA_IDLE);
+    assert(scsi_in_command(tur, NULL, 0) == 0);
+    check_blank();
+    assert(media_eject() && media_reload());
 
     /* A blank disc still enters the ordinary sequential recording path. */
     assert(scsi_in_command(reserve, NULL, 0) == 0 && media_reload());
@@ -269,7 +276,7 @@ static void test_packet_media(void)
     assert(media_get()->complete && !media_get()->session_open && media_get()->data_lba == PACKET);
     media_shutdown();
     storage_deinit();
-    puts("media: formatted packet write, sync, reload, blank and busy timers passed");
+    puts("media: formatted packet write, sync, reload, blank and work-based ready/busy passed");
 }
 
 static void track_info(uint32_t track, uint8_t info[48])

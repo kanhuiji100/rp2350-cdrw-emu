@@ -101,6 +101,7 @@ int main(void)
 
     for (;;) {
         tud_task();
+        scsi_task();
         ui_task();
 
         bool usb_mounted = tud_mounted();

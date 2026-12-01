@@ -135,6 +135,20 @@ static bool begin_command(uint8_t opcode)
         s_scsi.ua_pending = false;
         return false;
     }
+    /* Capability and event polling remain available during an immediate
+       operation. Hold media I/O and tray changes until the sidecar is durable. */
+    if (!ua_exempt && opcode != OP_PREVENT_ALLOW) {
+        media_operation_t op = media_operation();
+        if (op == MEDIA_FORMATTING || op == MEDIA_ERASING) {
+            scsi_set_sense(SENSE_NOT_READY, 0x04, op == MEDIA_FORMATTING ? 0x04 : 0x07);
+            return false;
+        }
+        if (op == MEDIA_FORMAT_ERROR && opcode != 0x04 && opcode != OP_BLANK &&
+            opcode != OP_READ_FORMAT_CAPACITIES && opcode != OP_START_STOP_UNIT) {
+            scsi_set_sense(SENSE_MEDIUM_ERROR, 0x31, 0x00); /* medium format corrupted */
+            return false;
+        }
+    }
     return true;
 }
 
@@ -954,7 +968,8 @@ static int32_t get_event_status(const uint8_t *cdb, uint8_t *buf)
     }
     memset(buf, 0, 8);
     buf[3] = 0x5E;
-    bool busy = media_is_formatting() || media_is_erasing();
+    media_operation_t op = media_operation();
+    bool busy = op == MEDIA_FORMATTING || op == MEDIA_ERASING;
     if (!busy) s_scsi.busy_reported = false;
     uint32_t len = 8;
     if ((classes & 0x02) && s_scsi.features_changed && !busy) {
@@ -1054,6 +1069,28 @@ static int32_t request_sense(uint8_t *buf)
     return 18;
 }
 
+/* IMMED acknowledges acceptance. Completion and the Feature Change event
+   follow the last real FatFs sync. There is no simulated optical latency. */
+void scsi_task(void)
+{
+    media_operation_t op = media_operation();
+    if (op != MEDIA_FORMATTING && op != MEDIA_ERASING) return;
+    media_step_operation();
+    if (media_operation() == MEDIA_IDLE) s_scsi.features_changed = true;
+}
+
+static int32_t start_operation(media_operation_t op, uint32_t blocks, bool immediate)
+{
+    if (!media_start_operation(op, blocks)) return fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
+    s_scsi.busy_reported = false;
+    s_scsi.features_changed = false;
+    if (immediate) return 0;
+    do {
+        scsi_task();
+    } while (media_operation() == op);
+    return media_operation() == MEDIA_IDLE ? 0 : fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
+}
+
 static int32_t format_unit(const uint8_t *cdb, const uint8_t *data, uint32_t len)
 {
     if (require_media() < 0) return -1;
@@ -1078,16 +1115,11 @@ static int32_t format_unit(const uint8_t *cdb, const uint8_t *data, uint32_t len
     } else if (len != 0) {
         return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
     }
-    if (!media_format_capacity(blocks)) {
-        return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
-    }
-    s_scsi.busy_reported = false;
-    s_scsi.features_changed = true;
     LOGF("SCSI: FORMAT UNIT len=%lu data=%02X %02X %02X %02X %02X %02X",
          (unsigned long)len, data ? data[0] : 0, data ? data[1] : 0,
          data ? data[2] : 0, data ? data[3] : 0, data ? data[4] : 0,
          data ? data[5] : 0);
-    return 0;
+    return start_operation(MEDIA_FORMATTING, blocks, data && (data[1] & 0x02));
 }
 
 static int32_t start_stop(const uint8_t *cdb)
@@ -1136,12 +1168,7 @@ static int32_t blank_command(const uint8_t *cdb)
     if (type != 0 && type != 1 && type != 4) {
         return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
     }
-    if (!media_blank()) {
-        return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
-    }
-    s_scsi.busy_reported = false;
-    s_scsi.features_changed = true;
-    return 0;
+    return start_operation(MEDIA_ERASING, 0, (cdb[1] & 0x10) != 0);
 }
 
 static int32_t close_track_session(const uint8_t *cdb)
@@ -1187,8 +1214,6 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
     }
     case OP_TEST_UNIT_READY:
         if (require_media() < 0) return -1;
-        if (media_is_erasing()) return fail(SENSE_NOT_READY, 0x04, 0x07);
-        if (media_is_formatting()) return fail(SENSE_NOT_READY, 0x04, 0x04);
         return 0;
     case OP_REQUEST_SENSE:
         return request_sense(buf);

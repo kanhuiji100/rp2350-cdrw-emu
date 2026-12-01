@@ -68,8 +68,16 @@ bool media_blank(void);
 bool media_format(void);
 bool media_format_capacity(uint32_t blocks);
 bool media_is_formatted(void);
-bool media_is_formatting(void);
-bool media_is_erasing(void);
+typedef enum {
+    MEDIA_IDLE,
+    MEDIA_FORMATTING,
+    MEDIA_ERASING,
+    MEDIA_FORMAT_ERROR,
+} media_operation_t;
+media_operation_t media_operation(void);
+bool media_start_operation(media_operation_t op, uint32_t blocks);
+/* Advance one storage step. A failed operation can be retried or ejected. */
+void media_step_operation(void);
 bool media_close_session(bool finalize);
 bool media_reserve_track(uint32_t lba, uint32_t blocks);
 bool media_sync(void);

@@ -63,8 +63,9 @@ bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
 bool media_format_capacity(uint32_t b) { (void)b; return true; }
 bool media_is_formatted(void) { return false; }
-bool media_is_formatting(void) { return false; }
-bool media_is_erasing(void) { return false; }
+media_operation_t media_operation(void) { return MEDIA_IDLE; }
+bool media_start_operation(media_operation_t op, uint32_t blocks) { (void)op; (void)blocks; return true; }
+void media_step_operation(void) {}
 bool media_close_session(bool f) { (void)f; return true; }
 bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
 bool media_sync(void) { return true; }

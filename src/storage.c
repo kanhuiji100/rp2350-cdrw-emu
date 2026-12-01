@@ -196,37 +196,32 @@ bool storage_make_disc_dir(void)
 
 static uint8_t s_zero_chunk[4096];
 
-static bool zero_range(FIL *f, uint64_t off, uint64_t len)
+storage_clear_result_t storage_clear_edges_step(FIL *file, uint64_t bytes, uint32_t *cleared)
 {
-    while (len) {
-        UINT chunk = len > sizeof(s_zero_chunk) ? sizeof(s_zero_chunk) : (UINT)len;
-        UINT bw = 0;
-        if (f_lseek(f, (FSIZE_t)off) != FR_OK) {
-            return false;
-        }
-        if (f_write(f, s_zero_chunk, chunk, &bw) != FR_OK || bw != chunk) {
-            return false;
-        }
-        off += chunk;
-        len -= chunk;
-    }
-    return true;
+    const uint32_t edge = 1024u * 1024u;
+    uint32_t total = bytes < 2 * edge ? (uint32_t)bytes : 2 * edge;
+    if (!file || !total || *cleared > total) return STORAGE_CLEAR_ERROR;
+    if (*cleared == total) return f_sync(file) == FR_OK ? STORAGE_CLEAR_DONE : STORAGE_CLEAR_ERROR;
+
+    uint64_t offset = *cleared;
+    if (bytes > total && *cleared >= edge) offset += bytes - total;
+    UINT chunk = total - *cleared;
+    if (chunk > sizeof(s_zero_chunk)) chunk = sizeof(s_zero_chunk);
+    UINT written = 0;
+    if (f_lseek(file, offset) != FR_OK || f_write(file, s_zero_chunk, chunk, &written) != FR_OK ||
+        written != chunk) return STORAGE_CLEAR_ERROR;
+    *cleared += written;
+    return STORAGE_CLEAR_MORE;
 }
 
-bool storage_zero_file_edges(FIL *f, uint64_t bytes)
+bool storage_zero_file_edges(FIL *file, uint64_t bytes)
 {
-    if (!f || bytes == 0) {
-        return false;
-    }
-    const uint64_t edge = 1024ull * 1024ull;
-    bool ok;
-    if (bytes <= edge * 2ull) {
-        ok = zero_range(f, 0, bytes);
-    } else {
-        ok = zero_range(f, 0, edge) &&
-             zero_range(f, bytes - edge, edge);
-    }
-    return ok && f_sync(f) == FR_OK;
+    uint32_t cleared = 0;
+    storage_clear_result_t result;
+    do {
+        result = storage_clear_edges_step(file, bytes, &cleared);
+    } while (result == STORAGE_CLEAR_MORE);
+    return result == STORAGE_CLEAR_DONE;
 }
 
 bool storage_create_blank_image(const char *path, uint32_t sectors)

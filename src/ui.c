@@ -368,6 +368,10 @@ static void rescan_discs(void)
 
 static bool host_locked_message(void)
 {
+    if (media_operation() == MEDIA_FORMATTING || media_operation() == MEDIA_ERASING) {
+        ui_show_message("DRIVE BUSY");
+        return true;
+    }
     if (scsi_media_locked()) {
         ui_show_message("HOST LOCKED DRIVE");
         return true;
@@ -380,7 +384,10 @@ static void do_eject(void)
     if (host_locked_message()) return;
     const media_status_t *m = media_get();
     if (m->present) {
-        media_eject();
+        if (!media_eject()) {
+            ui_show_message("EJECT FAILED");
+            return;
+        }
         scsi_notify_media_change(false);
         ui_show_message("DISC EJECTED");
     } else {

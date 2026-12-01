@@ -49,6 +49,13 @@ bool storage_create_blank_image(const char *path, uint32_t sectors);
 
 /* Zero the first and last 1 MiB of an image to remove stale ISO/UDF
  * signatures while keeping quick erase fast. */
+typedef enum {
+    STORAGE_CLEAR_MORE,
+    STORAGE_CLEAR_DONE,
+    STORAGE_CLEAR_ERROR,
+} storage_clear_result_t;
+/* Start cleared at zero. Each call writes at most one chunk; DONE includes f_sync. */
+storage_clear_result_t storage_clear_edges_step(FIL *file, uint64_t bytes, uint32_t *cleared);
 bool storage_zero_file_edges(FIL *f, uint64_t bytes);
 bool storage_make_disc_dir(void);
 
