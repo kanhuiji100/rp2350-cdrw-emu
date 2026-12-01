@@ -24,6 +24,7 @@ static uint8_t s_decode[DECODE_BATCH * MEDIA_SECTOR_SIZE];
 static media_operation_t s_operation;
 static uint32_t s_operation_capacity;
 static uint32_t s_cleared_bytes;
+static uint32_t s_operation_started_ms;
 
 media_operation_t media_operation(void)
 {
@@ -653,6 +654,7 @@ bool media_start_operation(media_operation_t op, uint32_t blocks)
     if (!target) target = s_status.capacity_lba;
     if (!target || target > s_status.nominal_lba) return false;
     /* Keep an interrupted image identifiable even after the board loses power. */
+    s_operation_started_ms = util_millis();
     s_operation = op;
     if (!media_save_meta()) {
         s_operation = MEDIA_FORMAT_ERROR;
@@ -689,8 +691,9 @@ void media_step_operation(void)
     s_meta_dirty = true;
     s_operation = MEDIA_IDLE;
     if (!media_save_meta()) s_operation = MEDIA_FORMAT_ERROR;
-    LOGF("media: %s cap=%lu status=%d", formatted ? "format" : "blank",
-         (unsigned long)s_operation_capacity, (int)s_operation);
+    LOGF("media: %s cap=%lu status=%d elapsed_ms=%lu", formatted ? "format" : "blank",
+         (unsigned long)s_operation_capacity, (int)s_operation,
+         (unsigned long)(util_millis() - s_operation_started_ms));
 }
 
 static bool run_operation(media_operation_t op, uint32_t blocks)
