@@ -1,7 +1,6 @@
 # RP2350 CD-RW Emulator — 后续方案与开发计划
 
-当前基线：**v1.1.0** 在 Linux/Kylin + cdrecord、ImgBurn 下已能刻录和 Verify。
-Windows 10 仍能识别为 CD-RW、显示 4x、执行 FORMAT UNIT，但 IMAPI 不发 WRITE。
+这份计划记录了 **v1.1.0** 的基线。当时 Linux/Kylin + cdrecord 和 ImgBurn 已能刻录，Windows 10 在 FORMAT UNIT 后停留在轮询阶段。后续实机测试已验证 Windows Mastered 追加（explorer.2）和 Live File System 格式化、写入及重插读回（explorer.3）。[实机记录](verification.md)
 
 ---
 

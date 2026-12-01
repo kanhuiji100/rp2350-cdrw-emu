@@ -88,13 +88,13 @@ Important files:
 10. Do not commit `build/`, `build-host/`, `discs/`, captures or firmware
     signing secrets. Release UF2 artifacts may be force-added intentionally.
 
-## Current known issue (P0)
+## Windows hardware validation
 
-Windows Explorer has appended a second Mastered session and read its new file
-back after reinsertion on explorer.2. Live File System still needs hardware validation. The `README.md` Windows section has
-acceptance steps. `tests/run.sh` exercises the transport, MMC responses and
-image state transitions. Earlier hardware results and the outstanding capture
-requests are recorded in `docs/verification.md` and `TODO.MD`.
+Explorer appended a second Mastered session on explorer.2. On explorer.3,
+Live File System formatting and two rounds of writes with eject/reinsert and
+SHA-1 verification passed on hardware. The measured interval from FORMAT UNIT
+to the first UDF WRITE was 9.78 s. See `docs/verification.md` for the capture
+boundaries and `README.md` for the test procedure.
 
 ## Sibling sync
 

@@ -16,7 +16,7 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 
 设备带 SSD1306 128×64 OLED 和 EC11 旋转编码器，可以脱机选盘、弹出、新建空白盘和快速擦除。
 
-> **v1.2.1-explorer.2** 已在 Windows 资源管理器实测完成 Mastered 追加、重插及新文件读回。测试固件 **v1.2.1-explorer.3** 修正 XA 数据轨、速度和容量报告，并按 SD 卡的实际写入进度完成 Live File System 的介质格式化。Windows 的 Live File System 端到端操作仍待实测。
+> **v1.2.1-explorer.3** 已在 Windows 资源管理器实测通过 Live File System（“类似于 U 盘”）格式化和两轮文件写入。每轮重新装盘后，测试者核对了文件 SHA-1，结果均与源文件一致。BurnAware 已显示 4×。Mastered 追加、重插和新文件读回已在 **v1.2.1-explorer.2** 实测通过。[实机验证记录](docs/verification.md)
 >
 > ImgBurn 刻录/Verify 和 Linux cdrecord/Kylin 的实机验证记录来自 v1.1。
 
@@ -40,7 +40,7 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 | 写路径流水线 | ✅ |
 | Windows 资源管理器识别为 CD-RW、显示 4x | ✅ |
 | Windows 资源管理器 Mastered | 首次刻录、追加及新文件读回已实测（explorer.2）。 |
-| Windows Live File System | 待 Windows 实机验收 |
+| Windows Live File System | 格式化、写入、追加写入及两次重插后的 SHA-1 校验均已实测（explorer.3）。 |
 
 ## 硬件
 
@@ -254,12 +254,11 @@ Kylin 的镜像刻录也可用。
 3. 镜像工具
 4. FatFs + MBR/FAT32 + `f_expand`
 
-当前测试通过。真实 SD 卡时序、USB 枚举和刻录仍需上板验证。
+主机回归和实机测试的环境、固件版本与结果见[验证记录](docs/verification.md)。
 
 ## 已知限制
 
 - 只模拟 CD 类介质，不模拟 DVD。
-- Windows Live File System 的格式化、文件级修改及本版固件的兼容性仍待实机验证。
 - exFAT 只支持挂载/读写，不在 MCU 上格式化；卡需先在 PC 上格式化为 exFAT。
 - 快速擦除只清首尾各 1 MiB，不是完整 700 MB 擦除。
 - 4x 是 USB 1.1 下可靠速度；8x 以上可能 underrun。

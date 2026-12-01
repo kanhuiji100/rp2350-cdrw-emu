@@ -4,21 +4,23 @@
 For high-capacity DVD/BD and USB 2.0 performance, use
 `pi3b-cdrw-emu`.
 
-## P0 — Windows Live File System
+## Windows Explorer recording
 
-- [ ] Make Windows Explorer “类似于 U 盘” formatting complete.
+- [x] Complete a Windows Explorer “类似于 U 盘” format on RP2350 hardware (explorer.3).
 - [ ] Verify the freshly built v1.2.0 firmware on hardware; the CD-RW
       protocol sync currently has host-test + firmware build coverage only.
-- [ ] Capture Windows Explorer live-FS formatting on the RP2350 and compare
-      post-FORMAT `READ TRACK`/`WRITE` with the real-drive capture.
+- [x] Capture Explorer Live File System formatting on the RP2350. The trace
+      shows the fixed-packet track query and the first UDF write after FORMAT.
+- [ ] Compare the post-FORMAT sequence with a physical optical drive capture.
 - [x] Cover TinyUSB failed-IN halt/clear/CSW, short successful IN and reset
       recovery with host tests. Verify the same ordering with USBPcap on hardware.
 - [x] Explorer on `1.2.1-explorer.1`: recognize a blank 700 MiB image,
       burn a first Mastered session and read its filesystem after reinsertion.
 - [x] On `1.2.1-explorer.2`, append a second Mastered session and read its new
       file after reinsertion. The second session retained the first file's extent.
-- [ ] On `1.2.1-explorer.3`, time a Live File System format through the first
-      UDF write and verify a modified file after reinserting the image.
+- [x] On `1.2.1-explorer.3`, measure FORMAT to first UDF write (9.78 s) and
+      verify file readback after both writing rounds and reinsertions. The tester
+      reports matching SHA-1 hashes. BurnAware displays 4×.
 
 ## P1 — Hardware validation of v1.2.0
 
