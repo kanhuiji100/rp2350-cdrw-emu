@@ -352,11 +352,11 @@ static void test_format_capacity(void)
     assert(scsi_in_command(capacities, response, sizeof(response)) == 28);
     memcpy(params + 4, response + 12, 8); /* replay the advertised 00h */
     assert(scsi_out_command(format, params, sizeof(params)) < 0);
-    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x26 && !g_formatting);
+    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x26 && g_operation == MEDIA_IDLE);
     memcpy(params + 4, response + 20, 8);
     params[8] = 0; /* even with otherwise valid packet-format parameters */
     assert(scsi_out_command(format, params, sizeof(params)) < 0);
-    assert(scsi_get_sense()->asc == 0x26 && !g_formatting && !g_media.formatted);
+    assert(scsi_get_sense()->asc == 0x26 && g_operation == MEDIA_IDLE && !g_media.formatted);
 
     g_media.writable = false;
     check_format_capacity(2, 1430, 0, 0);
@@ -367,6 +367,7 @@ static void test_format_capacity(void)
     params[8] = 0x40;
     util_put_be32(params + 4, 8192);
     assert(scsi_out_command(format, params, sizeof(params)) == 0);
+    scsi_task(); /* IMMED reports the new capacity once the operation completes. */
     check_format_capacity(2, 8192, 358400, 295264);
     g_media.write_protected = true;
     check_format_capacity(2, 8192, 0, 0);

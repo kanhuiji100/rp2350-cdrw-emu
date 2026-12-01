@@ -979,7 +979,7 @@ static int32_t get_event_status(const uint8_t *cdb, uint8_t *buf)
     bool busy = op == MEDIA_FORMATTING || op == MEDIA_ERASING;
     if (!busy) s_scsi.busy_reported = false;
     uint32_t len = 8;
-    if ((classes & 0x02) && s_scsi.features_changed && !busy) {
+    if ((classes & 0x02) && s_scsi.features_changed && op == MEDIA_IDLE) {
         /* Operational Change: the sequential/packet write features changed.
            cdrom.sys uses this event to re-query current MMC capabilities. */
         buf[2] = 1;
