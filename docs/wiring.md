@@ -69,9 +69,12 @@ cmake -S . -B build -G Ninja -DPICO_BOARD=pico2 \
 
 ### microSD SPI 模块
 
-> **蓝色“MicroSD Card Adapter”特别注意**：如果模块背面有 `AMS1117-3.3` 和 `74LVC125A`，它通常是 **5 V 供电型**（板载 LDO 给 SD 卡供 3.3 V，电平转换器输出仍应为 3.3 V）。这种模块的 `VCC` 接 Pico 的 **VBUS/5 V（物理 40 脚）**，不是 3V3；接 3V3 可能导致卡供电不足而 `SD INIT FAIL`。上电前必须测量模块信号脚高电平，确认不超过 3.3 V；若输出 5 V，不能直连 Pico。
+> **microSD 模块供电要按模块类型区分：**
 >
-> 如果模块背面没有稳压器/电平转换芯片（只有上拉电阻），则 `VCC` 接 **3V3**，绝不能接 5 V。分不清时先拍背面照片确认。
+> - 背面有 `AMS1117-3.3` + `74LVC125A` 的蓝色模块：`VCC` 接 Pico 的 **VBUS（5 V，物理 40 脚）**，由板载 LDO 给卡供 3.3 V；信号经电平转换后为 3.3 V，可直连。
+> - 背面只有上拉电阻、没有稳压器的模块：`VCC` 接 **3V3**，绝不能接 5 V。
+> - 上电前先测量模块信号脚高电平，确认不超过 3.3 V；若输出 5 V，不能直连 Pico。
+> - 分不清模块类型时先拍背面照片确认。
 
 常见模块的丝印顺序不一致，可能是：
 
@@ -79,19 +82,15 @@ cmake -S . -B build -G Ninja -DPICO_BOARD=pico2 \
 CS  SCK  MOSI  MISO  VCC  GND
 ```
 
-也可能是 `GND VCC MISO MOSI SCK CS`。**以模块丝印为准**。模块若有 3.3 V 稳压器和电平转换器，仍然建议 `VCC` 接 Pico 的 3V3，而不是 5 V，避免信号电平不匹配。
+也可能是 `GND VCC MISO MOSI SCK CS`。**以模块丝印为准**。
 
-SPI 线建议短于 10 cm。25 MHz 对杜邦线可能偏高；如果出现 `NO MICROSD` 或读写错误，把 `src/board.h` 中：
-
-```c
-#define CDRW_SD_SPI_HZ (25 * 1000 * 1000)
-```
-
-改成：
+SPI 线建议短于 10 cm。当前固件固定使用 **12 MHz**（该卡/模块上 16/20 MHz 不稳定）：
 
 ```c
 #define CDRW_SD_SPI_HZ (12 * 1000 * 1000)
 ```
+
+如果出现 `NO MICROSD` 或读写错误，优先检查供电、接线和卡本身，不要提高时钟。
 
 ### OLED
 
@@ -144,13 +143,14 @@ SPI 线建议短于 10 cm。25 MHz 对杜邦线可能偏高；如果出现 `NO M
 - 打开串口助手后按一下 Pico 的 RUN/重新上电，才能看到启动日志。
 - 日志示例：
   ```
-  RP2350 CD-RW emulator v1.0.8
+  RP2350 CD-RW emulator v1.2.1-explorer.3
   [     120] storage: SD initialized, mounting FatFs
-  [     145] SD: init OK, type=SDSC, blocks=...
+  [     145] SD: init OK, type=SDHC, blocks=...
   [     150] media: opened /discs/DISC01.CDR (734003200 bytes)
   [     152] media: CD-RW BLANK cap=358400 data=0 nwa=0 meta=yes
-  [    1200] CBW op=2A dir=OUT len=65536 ...
-  [    1203] WRITE lba=0 blocks=32 src=2048 discard=0 data=65536
+  [    1200] SCSI: FORMAT UNIT blocks=295264 immediate=1
+  [    9000] media: format cap=295264 status=0 elapsed_ms=...
+  [    9200] CBW op=2A dir=OUT len=65536 cdb=2A 00 00 00 00 00
   ```
 
 ## 电源与 USB

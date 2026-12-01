@@ -1,69 +1,32 @@
 # TODO — RP2350 USB CD-RW emulator
 
-**Positioning:** plug-and-play, low-cost, USB 1.1 CD-RW emulator.
-For high-capacity DVD/BD and USB 2.0 performance, use
-`pi3b-cdrw-emu`.
+当前发布：**v1.2.1-explorer.3**。已完成与未覆盖的验证状态见 `docs/verification.md`，后续方向见 `docs/roadmap.md`。
 
-## Windows Explorer recording
+## P1 — 收尾验证
 
-- [x] Complete a Windows Explorer “类似于 U 盘” format on RP2350 hardware (explorer.3).
-- [ ] Verify the freshly built v1.2.0 firmware on hardware; the CD-RW
-      protocol sync currently has host-test + firmware build coverage only.
-- [x] Capture Explorer Live File System formatting on the RP2350. The trace
-      shows the fixed-packet track query and the first UDF write after FORMAT.
-- [ ] Compare the post-FORMAT sequence with a physical optical drive capture.
-- [x] Cover TinyUSB failed-IN halt/clear/CSW, short successful IN and reset
-      recovery with host tests. Verify the same ordering with USBPcap on hardware.
-- [x] Explorer on `1.2.1-explorer.1`: recognize a blank 700 MiB image,
-      burn a first Mastered session and read its filesystem after reinsertion.
-- [x] On `1.2.1-explorer.2`, append a second Mastered session and read its new
-      file after reinsertion. The second session retained the first file's extent.
-- [x] On `1.2.1-explorer.3`, measure FORMAT to first UDF write (9.78 s) and
-      verify file readback after both writing rounds and reinsertions. The tester
-      reports matching SHA-1 hashes. BurnAware displays 4×.
+- [ ] 在 explorer.3 上重跑 ImgBurn 刻录 + Verify。
+- [ ] 在 explorer.3 上重跑 Linux `cdrecord` / Kylin 读写。
+- [ ] OLED/EC11 逐项复核：选盘、New blank、Erase、Eject/Reload、Info、SCSI debug。
+- [ ] Live File System 中删除、重命名文件；同时写入多个大文件。
+- [ ] 三个及以上 Mastered 会话的链式追加，重插后逐会话回读。
+- [ ] macOS 主机基础读写。
+- [ ] 与真实 USB CD-RW 的成功流程抓包逐命令对照。
 
-## P1 — Hardware validation of v1.2.0
+## P2 — 功能
 
-- [ ] Flash `dist/cdrw_emulator_v1.2.0.uf2` and verify enumeration.
-- [ ] ImgBurn erase → burn → verify on a 700 MB `.CDR`.
-- [ ] ImgBurn multi-session append after the non-finalizing close fix.
-- [ ] Linux `cdrecord`/Kylin read/write.
-- [ ] OLED + EC11: load, new blank, erase, delete.
-- [ ] Check blank-disc Explorer “刻录光盘” dialog still opens.
+- [ ] 非标准容量预设（650/800/900 MB）：CAPACITY、FORMAT CAPACITIES、TOC、ATIP 联动，标记 experimental。
+- [ ] 第二 LUN 只读工具光盘：多 LUN 的 GET MAX LUN、CBW LUN 字段、独立介质状态。
+- [ ] 性能：读三缓冲、CMD25 等待优化、连续镜像的簇映射；以真实卡验证稳定性。
 
-## P1 — CD-RW protocol regressions
+## P3 — 工程
 
-- [ ] Add host tests for:
-  - [ ] A4 REPORT KEY response
-  - [ ] GET EVENT 0x5A/0x5E
-  - [x] async BLANK/FORMAT TUR (`2/04/07`, `2/04/04`)
-  - [ ] complete DiscInfo 34 / blank 36
-  - [ ] TOC control/lead-out and TOC-before-write failure
-  - [x] Track 48 blank / 36 formatted
-  - [x] format capacities 358400 + 295264
-- [ ] Verify `tools/cdrw.py` v2 metadata with old v1 images.
+- [ ] GitHub Actions：host 回归 + 交叉编译。
+- [ ] 发布自动化：构建、`dist/SHA256SUMS`、Release 附件、版本标签。
+- [ ] 真实 SD 卡上的格式化中断/掉电恢复测试。
+- [ ] 保持 `README`、`AGENT.MD`、`docs/verification.md` 与本文件随发布同步。
 
-## P2 — Performance and robustness
+## 非目标
 
-- [ ] Document measured USB 1.1 throughput and SD SPI clock.
-- [ ] Check SD write pipeline on slow cards; avoid watchdog/timeouts.
-- [ ] Add a release checksum update to `tools/build.sh`.
-- [ ] Keep `dist/` release artifacts reproducible.
-
-## Sync status with pi3b-cdrw-emu
-
-Ported:
-- [x] A4 REPORT KEY
-- [x] GET EVENT 0x5E/0x5A
-- [x] async BLANK/FORMAT
-- [x] DiscInfo 34/36 and complete fields
-- [x] TOC control/lead-outs
-- [x] Track 48/36
-- [x] format capacity 295264/physical 358400
-- [x] meta v2 and non-finalizing close session
-
-Not applicable / intentionally not ported:
-- [ ] DVD-RW / BD-RE profiles and Disc Structure
-- [ ] FunctionFS / USB 2.0 stack
-- [ ] Linux OLED/i2c-dev backend
-- [ ] BOT failed-IN short-packet workaround (TinyUSB path differs)
+- DVD/BD、USB 2.0/3.0、FunctionFS（见姊妹项目）。
+- 音频 CD、CD-Text、RAW 写、MRW/DVD+RW 后台格式化。
+- RP2350 上的 24×/52×。

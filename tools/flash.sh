@@ -35,7 +35,7 @@ cat >&2 <<'EOF'
 No picotool and no RPI-RP2 volume found.
 
 1. Hold BOOTSEL while plugging the Pico 2 into USB.
-2. Copy dist/cdrw_emulator_v1.1.0.uf2 to the RPI-RP2 drive.
+2. Copy the UF2 from dist/ to the RPI-RP2 drive.
 3. The board reboots automatically.
 
 Or install picotool and rerun this script.

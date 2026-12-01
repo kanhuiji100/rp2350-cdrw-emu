@@ -13,4 +13,4 @@
 python3 tools/cdrw.py mkiso examples/demo_folder examples/demo.iso --volume-id RPCDRW_DEMO
 ```
 
-要测试可写 CD-RW，请按 README 用 `tools/cdrw.py create` 创建一张 700 MiB 的 `.CDR`，再用 ImgBurn / wodim 把 `demo.iso` 刻进去。
+要测试可写 CD-RW，请按 README 用 `tools/cdrw.py create` 创建一张 700 MiB 的 `.CDR`，再用 Windows 资源管理器、ImgBurn 或 `wodim` 把 `demo.iso` 刻进去。
