@@ -7,6 +7,7 @@
 #include "util.h"
 
 static media_status_t g_media;
+static bool g_formatting;
 
 const media_status_t *media_get(void) { return &g_media; }
 bool media_is_present(void) { return g_media.present; }
@@ -23,9 +24,15 @@ bool media_write_blocks(uint32_t l, const void *s, uint32_t b) { (void)l; (void)
 bool media_write_raw_blocks(uint32_t l, const void *s, uint32_t b, uint32_t z) { (void)l; (void)s; (void)b; (void)z; return true; }
 bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
-bool media_format_capacity(uint32_t b) { (void)b; return true; }
+bool media_format_capacity(uint32_t blocks)
+{
+    g_media.capacity_lba = blocks ? blocks : g_media.nominal_lba;
+    g_media.blank = false;
+    g_media.formatted = g_media.complete = g_formatting = true;
+    return true;
+}
 bool media_is_formatted(void) { return false; }
-bool media_is_formatting(void) { return false; }
+bool media_is_formatting(void) { return g_formatting; }
 bool media_is_erasing(void) { return false; }
 bool media_close_session(bool f) { (void)f; return true; }
 bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
@@ -39,7 +46,8 @@ static void reset_media(void)
     g_media.present = true;
     g_media.writable = true;
     g_media.kind = MEDIA_KIND_CDRW;
-    g_media.capacity_lba = 358400;
+    g_media.nominal_lba = g_media.capacity_lba = 358400;
+    g_formatting = false;
     g_media.data_lba = 0;
     g_media.nwa = 0;
     g_media.blank = true;
@@ -109,7 +117,7 @@ static void test_capacity_and_config(void)
 static void test_disc_and_toc(void)
 {
     reset_media();
-    uint8_t cdb[16] = {0x51, 0, 0, 0, 0, 0, 0, 0, 32, 0};
+    uint8_t cdb[16] = {0x51, 0, 0, 0, 0, 0, 0, 0, 36, 0};
     uint8_t buf[512];
     int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
     assert(n == 36);                    /* blank CD-RW: ATIP fields present */
@@ -255,33 +263,171 @@ static void test_write_params_and_ua(void)
 static void test_event(void)
 {
     reset_media();
-    scsi_notify_media_event(3);
-    uint8_t cdb[16] = {0x4A, 1, 0, 0, 0x10, 0, 0, 0, 8, 0};
+    scsi_notify_media_change(true);
+    uint8_t cdb[16] = {0x4A, 1, 0, 0, 0x40, 0, 0, 0, 8, 0};
     uint8_t buf[32];
-    int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
-    assert(n == 8);
-    assert(util_be16(buf) == 6);
-    assert(buf[2] == 0x06 && buf[3] == 0x5E);
-    assert(buf[4] == 0x02);
-    assert(buf[5] == 0x01);
-
-    n = scsi_in_command(cdb, buf, sizeof(buf));
-    assert(n == 8 && buf[4] == 0);
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[2] == 6);
+    cdb[4] = 0x10;
+    cdb[8] = 4;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 4 && buf[2] == 4);
+    cdb[8] = 8;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8);
+    assert(util_be16(buf) == 6 && buf[2] == 4 && buf[3] == 0x5E);
+    assert(buf[4] == 2 && buf[5] == 2);
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[4] == 0);
 }
 
 static void test_format_capacity(void)
 {
     reset_media();
     uint8_t cdb[16] = {0x23, 0, 0, 0, 0, 0, 0, 0, 12, 0};
-    uint8_t buf[32];
-    int32_t n = scsi_in_command(cdb, buf, sizeof(buf));
-    assert(n == 36);
-    assert(util_be32(buf) == 32);
+    uint8_t buf[20];
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 12);
+    assert(util_be32(buf) == 16);
+    cdb[8] = sizeof(buf);
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == sizeof(buf));
     assert(util_be32(buf + 4) == 358400);
     assert(buf[8] == 1); /* blank media is reported unformatted */
     assert(util_be32(buf + 12) == 295264);
     assert(buf[16] == 0x40);
     assert(((buf[9] << 16) | (buf[10] << 8) | buf[11]) == 0x800);
+}
+
+/* Windows sizes its MMC cache at startup, then requests current features
+   after media changes and probes individual features with short reads. */
+static void test_config_requests(void)
+{
+    reset_media();
+    uint8_t cdb[16] = {0x46, 0, 0, 0, 0, 0, 0, 1, 0};
+    uint8_t buf[256];
+    int32_t total = scsi_in_command(cdb, buf, sizeof(buf));
+    g_media.present = false;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == total && util_be16(buf + 6) == 0);
+    cdb[1] = 2;
+    cdb[8] = 12;
+    cdb[7] = 0;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 12);
+    assert(util_be32(buf) == 16 && buf[11] == 8);
+    cdb[8] = 0xFF;
+    cdb[3] = 0x2E;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 16);
+    assert(util_be16(buf + 8) == 0x2E && !(buf[10] & 1));
+    g_media.present = true;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 16);
+    assert((buf[10] & 1) && buf[12] == 0x22);
+    cdb[3] = 0x22; /* Unsupported feature between supported descriptors. */
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && util_be32(buf) == 4);
+    for (int formatted = 0; formatted <= 1; formatted++) {
+        g_media.formatted = formatted;
+        g_media.blank = !formatted;
+        g_media.complete = formatted;
+        cdb[1] = 1;
+        cdb[3] = 0;
+        int32_t len = scsi_in_command(cdb, buf, sizeof(buf));
+        bool incremental = false, overwrite = false;
+        for (int i = 8; i < len; i += 4 + buf[i + 3]) {
+            assert(buf[i + 2] & 1);
+            uint16_t feature = util_be16(buf + i);
+            if (feature == 0x21) incremental = true;
+            if (feature == 0x26) overwrite = true;
+            if (feature == 0x10) assert(util_be16(buf + i + 8) == (formatted ? 32 : 1));
+        }
+        assert(incremental == !formatted && overwrite == formatted);
+    }
+    cdb[1] = 3;
+    assert(scsi_in_command(cdb, buf, sizeof(buf)) < 0);
+}
+
+static void test_write_page_roundtrip(void)
+{
+    reset_media();
+    uint8_t sense[16] = {0x5A, 0, 5, 0, 0, 0, 0, 0, 128};
+    uint8_t select[16] = {0x55, 0x10};
+    uint8_t buf[128];
+    uint8_t params[69] = {0};
+    assert(scsi_in_command(sense, buf, sizeof(buf)) == 60);
+    assert(util_be32(buf + 8 + 10) == 32 && util_be16(buf + 8 + 14) == 150);
+    params[7] = 8; /* skip a mode parameter block descriptor */
+    memcpy(params + 16, buf + 8, 52);
+    params[18] = 0x41; /* TAO */
+    params[19] = 0xC4; /* multisession, data track */
+    util_put_be16(select + 7, 68);
+    assert(scsi_out_command(select, params, 68) == 0);
+    assert(scsi_in_command(sense, buf, sizeof(buf)) == 60);
+    assert(buf[10] == 0x41 && buf[11] == 0xC4);
+    params[18] = 0x42;
+    util_put_be16(select + 7, 69);
+    assert(scsi_out_command(select, params, 69) < 0); /* truncated next page */
+    assert(scsi_in_command(sense, buf, sizeof(buf)) == 60 && buf[10] == 0x41);
+    sense[2] = 0x85; /* defaults survive MODE SELECT */
+    assert(scsi_in_command(sense, buf, sizeof(buf)) == 60 && buf[10] == 0x40);
+}
+
+static void test_format_to_packet_write(void)
+{
+    reset_media();
+    uint8_t buf[64];
+    uint8_t track[16] = {0x52, 1, 0, 0, 0, 1, 0, 0, 48};
+    uint8_t read[16] = {0x28, 0, 0, 0, 0, 0, 0, 0, 1};
+    uint32_t lba, blocks, size;
+    bool discard;
+    assert(!scsi_read_params(read, &lba, &blocks) && scsi_get_sense()->asc == 0x21);
+    assert(scsi_in_command(track, buf, sizeof(buf)) == 48);
+    assert(util_be32(buf + 12) == 0 && util_be32(buf + 16) == 358400);
+    assert(util_be32(buf + 24) == 358400 && buf[32] == 0 && buf[33] == 0);
+    uint8_t format[16] = {0x04, 0x11};
+    uint8_t params[12] = {0, 2, 0, 8, 0, 0, 0, 0, 0x40, 0, 0, 32};
+    util_put_be32(params + 4, 295264);
+    assert(scsi_out_command(format, params, sizeof(params) - 1) < 0);
+    params[8] = 0x44; /* Grow Last Session cannot be executed as a full format. */
+    assert(scsi_out_command(format, params, sizeof(params)) < 0);
+    assert(scsi_get_sense()->asc == 0x26 && g_media.blank && !g_formatting);
+    params[8] = 0x40;
+    util_put_be32(params + 4, 295265);
+    assert(scsi_out_command(format, params, sizeof(params)) < 0 && g_media.blank);
+    util_put_be32(params + 4, 295263); /* round up to a full packet */
+    assert(scsi_out_command(format, params, sizeof(params)) == 0);
+    uint8_t tur[16] = {0};
+    uint8_t event[16] = {0x4A, 1, 0, 0, 0x5A, 0, 0, 0, 8};
+    assert(scsi_in_command(tur, buf, sizeof(buf)) < 0 && scsi_get_sense()->ascq == 4);
+    assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 6 && buf[4] == 1);
+    assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[4] == 0 && buf[5] == 2);
+    g_formatting = false;
+    assert(scsi_in_command(tur, buf, sizeof(buf)) == 0);
+    event[4] = 0x10; /* media-only poll cannot consume an operational event */
+    assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 4 && buf[4] == 0);
+    event[4] = 0x5A;
+    assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 1 && buf[4] == 2);
+    assert(util_be16(buf + 6) == 1);
+    assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 6 && buf[4] == 0);
+    uint8_t fmtcap[16] = {0x23, 0, 0, 0, 0, 0, 0, 0, 36};
+    assert(scsi_in_command(fmtcap, buf, sizeof(buf)) == 20 && buf[8] == 2);
+    assert(util_be32(buf + 4) == 295264);
+    uint8_t disc[16] = {0x51, 0, 0, 0, 0, 0, 0, 0, 36};
+    assert(scsi_in_command(disc, buf, sizeof(buf)) == 34 && buf[2] == 0x1E);
+    uint8_t structure[16] = {0xAD};
+    assert(scsi_in_command(structure, buf, sizeof(buf)) < 0 && scsi_get_sense()->asc == 0x24);
+    uint8_t toc[16] = {0x43};
+    assert(scsi_in_command(toc, buf, sizeof(buf)) < 0);
+    for (int i = 0; i < 2; i++) {
+        track[1] = i; /* LBA and track-number queries agree */
+        assert(scsi_in_command(track, buf, sizeof(buf)) == 36 && util_be16(buf) == 34);
+        assert(buf[6] == 0xB1 && buf[7] == 2);
+        assert(util_be32(buf + 20) == 32 && util_be32(buf + 24) == 295264);
+    }
+    uint8_t write[16] = {0x2A, 0, 0, 0, 1, 0, 0, 0, 32};
+    assert(scsi_write_params(write, 32 * 2048, &lba, &blocks, &size, &discard));
+    assert(!discard && lba == 256 && size == 2048 && blocks == 32);
+    util_put_be32(write + 2, g_media.capacity_lba);
+    assert(!scsi_write_params(write, 32 * 2048, &lba, &blocks, &size, &discard));
+    assert(!discard && scsi_get_sense()->asc == 0x21);
+    g_media.data_lba = 288;
+    assert(scsi_in_command(track, buf, sizeof(buf)) == 36 && buf[6] == 0xB1);
+    toc[6] = 0xAA;
+    assert(scsi_in_command(toc, buf, sizeof(buf)) == 12 && buf[6] == 0xAA);
+    assert(util_be32(buf + 8) == 359336);
+    util_put_be32(read + 2, 0xFFFFFFFE);
+    assert(scsi_read_params(read, &lba, &blocks) && lba == 0xFFFFFFFE);
 }
 
 int main(void)
@@ -296,6 +442,9 @@ int main(void)
     test_write_params_and_ua();
     test_event();
     test_format_capacity();
+    test_config_requests();
+    test_write_page_roundtrip();
+    test_format_to_packet_write();
     puts("scsi tests: all passed");
     return 0;
 }

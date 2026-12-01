@@ -22,11 +22,11 @@ bash tests/run.sh
 # Firmware (Pico SDK vendored in third_party/pico-sdk)
 ./tools/build.sh
 # -> build/cdrw_emulator.uf2
-# -> dist/cdrw_emulator_v1.2.0.uf2
+# -> dist/cdrw_emulator_v1.2.1-explorer.1.uf2
 ```
 
-The host tests compile `src/scsi.c` and `src/util.c` with stubs for media,
-plus a TinyUSB BOT unit test and the Python image tool.
+The host tests cover MMC responses, the TinyUSB BOT driver with simulated
+endpoints, the Python image tool and SCSI writes to a FatFs-backed test disc.
 
 Dependencies on Debian:
 
@@ -64,16 +64,19 @@ Important files:
    the USB 1.1 link and SD card cannot provide high-capacity performance.
 2. **A4 REPORT KEY** returns `00 06 00 00 25 ff 01 00`; a CHECK CONDITION
    makes Windows reset the device.
-3. **GET EVENT** advertises classes `0x5E`; class `0x5A` returns
-   `00 06 06 5E ...`. This is required for Windows format polling.
+3. **GET EVENT** advertises class mask `0x5E`. A `0x5A` poll can return
+   Device Busy during FORMAT and Operational Change / Feature Change when
+   READY. A media-only poll (`0x10`) returns class 4. Consume a pending
+   event only when its class was requested and the full descriptor fits.
 4. **FORMAT UNIT/BLANK are asynchronous:** TUR reports `2/04/04` during
    format and `2/04/07` during erase, then READY.
 5. **Disc Information:** blank 36 bytes; complete 34 bytes, `0x1E`,
    bytes 12–15 `00 02 99 00`.
 6. **TOC:** CD-RW control `0x15`; format 0 lead-out `359336`, format 2
    lead-out `359848`. Do not synthesize a TOC before UDF data exists.
-7. **Track:** blank 48 bytes, flags `4F/01`; complete 36 bytes,
-   flags `B1/02`.
+7. **Track:** blank 48 bytes, flags `4F/01`, NWA at offset 12 and free
+   blocks at 16. A formatted fixed-packet track returns 36 bytes, flags
+   `B1/02` and 32 sectors per packet, including after a write or reload.
 8. **CLOSE TRACK/SESSION:** function 2 closes without finalizing;
    function 3 finalizes. This is required by ImgBurn multi-session.
 9. Meta is **version 2** with `FORMATTED` flag; the loader still accepts
@@ -83,15 +86,11 @@ Important files:
 
 ## Current known issue (P0)
 
-Windows built-in **Live File System** formatting still fails (“Windows
-无法完成格式化”). ImgBurn and Linux cdrecord paths work. The CD-RW SCSI
-behaviors above have been synced from the Orange Pi project; the remaining
-difference is on the Windows formatter/BOT side. See `TODO.MD`.
-
-The RP2350 BOT path is TinyUSB and cannot use the Linux FunctionFS
-short-packet workaround. If Windows fails during an IN command, inspect
-`src/usb_cdrom.c` error/CSW handling rather than blindly changing SCSI
-fields.
+Windows Explorer Mastered and Live File System both need RP2350 hardware
+validation on the current candidate. The `README.md` Windows section has
+acceptance steps. `tests/run.sh` exercises the transport, MMC responses and
+image state transitions. Earlier hardware results and the outstanding capture
+requests are recorded in `docs/verification.md` and `TODO.MD`.
 
 ## Sibling sync
 

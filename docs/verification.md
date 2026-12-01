@@ -1,6 +1,16 @@
 # 验证记录
 
-> **当前状态（v1.1.0）**
+## v1.2.1-explorer.1 主机回归
+
+Windows 光驱驱动会在启动时用 `GET CONFIGURATION` 查询设备支持的全部特性，再按当前介质或单项特性查询。针对 Profile List 的 12 字节短查询，旧固件在头部声明整张特性表的长度（120 字节）；测试固件返回前 12 字节，声明该项完整响应为 20 字节。读单项、无盘启动后装盘、空盘顺序写以及格式化后的固定包写均有回归断言。[微软光驱驱动的单项查询检查](https://github.com/microsoft/Windows-driver-samples/blob/800278d3a66158b2f0f7eb6e9ce880bedb54def3/storage/class/cdrom/src/init.c#L2310-L2362)
+
+USB BOT 测试覆盖失败读请求上的 STALL、主机清除端点 halt 后的 CSW，以及完整 64 字节短响应后的零长度包。SCSI 与 FatFs 联合测试覆盖格式化、固定包覆盖、同步、重新挂载读回、擦除和顺序刻录。格式化完成时，轮询主机会收到一次可写特性变更通知。[微软光驱驱动处理 Feature Change 的代码](https://github.com/microsoft/Windows-driver-samples/blob/800278d3a66158b2f0f7eb6e9ce880bedb54def3/storage/class/cdrom/src/autorun.c#L402-L446)
+
+本轮在 Linux 主机和 Pico 2 交叉工具链上完成。Windows 10/11 资源管理器的向导、实际 USB 传输及重新装盘后的文件校验仍待实机验收。测试固件保留了上游对首次数据写入前 TOC 查询返回 `05/24/00` 的处理。若格式化结束后主机仍反复查询 TOC，需用同一 Windows 向导的成功抓包核对首次 `WRITE(10)` 前的命令。[复测步骤](../README.md#windows)
+
+## 历史实机记录
+
+> **v1.1.0**
 >
 > - RP2350 实物上已验证：USB 光驱枚举、SD 卡读写、ImgBurn 刻录/Verify、Linux/Kylin + cdrecord 刻录和读取。
 > - exFAT、MCU 端新建空白盘、快速擦除已加入。

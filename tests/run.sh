@@ -16,7 +16,13 @@ cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -DCDRW_HOST_TEST \
 ./build-host/test_usb_bot
 python3 tests/test_tool.py
 
-# Optional FatFs + MBR/FAT32 smoke test (needs dosfstools + mtools).
+cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -DCDRW_HOST_TEST \
+    -Itests/host -Isrc -Ithird_party/fatfs \
+    tests/fatfs_smoke.c src/scsi.c src/media.c src/storage.c src/util.c \
+    third_party/fatfs/ff.c third_party/fatfs/ffunicode.c \
+    -o build-host/fatfs_smoke
+
+# Exercise the real media stack with an external MBR/FAT32 fixture when available.
 if command -v mkfs.vfat >/dev/null && command -v mcopy >/dev/null; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -38,14 +44,12 @@ PY
     mkfs.vfat -F 32 --offset 2048 -n RPCDRW "$tmp/sd.img" >/dev/null
     printf 'hello world\n' >"$tmp/hello.txt"
     mcopy -i "$tmp/sd.img@@1M" "$tmp/hello.txt" ::HELLO.TXT
-    cc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter \
-        -Ithird_party/fatfs \
-        tests/fatfs_smoke.c third_party/fatfs/ff.c third_party/fatfs/ffunicode.c \
-        -o build-host/fatfs_smoke
     ./build-host/fatfs_smoke "$tmp/sd.img" | tee "$tmp/fatfs.out"
     grep -q "hello.txt (12): hello world" "$tmp/fatfs.out"
     grep -q "f_expand 4MiB: 0" "$tmp/fatfs.out"
     echo "fatfs smoke: all passed"
+else
+    ./build-host/fatfs_smoke
 fi
 
 echo "all host tests passed"

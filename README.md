@@ -16,13 +16,9 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 
 设备带 SSD1306 128×64 OLED 和 EC11 旋转编码器，可以脱机选盘、弹出、新建空白盘和快速擦除。
 
-> 当前版本：**v1.2.0**
+> Windows 兼容性测试固件 **v1.2.1-explorer.1** 基于 v1.2.0，修复资源管理器刻录涉及的 USB 数据阶段、可写能力查询和固定包轨道状态。主机回归测试覆盖协议和镜像读写，两种资源管理器刻录方式均待 Pico 2 实机验收。
 >
-> 已验证路径：**ImgBurn 刻录/Verify**、**Linux cdrecord / Kylin**（v1.1 硬件基线）。
->
-> **v1.2.0 已同步 Orange Pi 版的 CD-RW 协议修复并完成主机测试 + 固件构建，尚需在 Pico 2 实机复测。**
->
-> Windows 自带“刻录光盘”仍不可用；Windows 下请使用 ImgBurn。详见 [已知限制](#已知限制)。
+> ImgBurn 刻录/Verify 和 Linux cdrecord/Kylin 的实机验证记录来自 v1.1。
 
 ## 功能状态
 
@@ -43,7 +39,7 @@ RP2350 版本无需主机守护进程，插上 USB 即用；代价是 USB 1.1 �
 | SD SPI DMA | ✅ |
 | 写路径流水线 | ✅ |
 | Windows 资源管理器识别为 CD-RW、显示 4x | ✅ |
-| Windows 自带 Live File System / Mastered | ❌ 实验未通过（协议行为已与 Orange Pi 版同步，待硬件复测） |
+| Windows 自带 Live File System / Mastered | 测试固件已构建，两种方式均待 Windows 实机验收 |
 
 ## 硬件
 
@@ -92,7 +88,7 @@ sudo apt install -y build-essential cmake ninja-build git \
 ```bash
 ./tools/build.sh
 # 生成 build/cdrw_emulator.uf2
-# 同时复制到 dist/cdrw_emulator_v1.2.0.uf2
+# 同时复制到 dist/cdrw_emulator_v1.2.1-explorer.1.uf2
 ```
 
 自定义板子/引脚：
@@ -182,13 +178,14 @@ Kylin 的镜像刻录也可用。
 
 ### Windows
 
-- 资源管理器会显示 **CD-RW 驱动器**
-- 双击可出现“如何使用这张光盘”
-- 速度显示 4x
-- **但 Windows 自带 Live File System / Mastered 仍未打通**
-- 请使用 **ImgBurn** 刻录和 Verify
+[下载 Pico 2 测试固件](dist/cdrw_emulator_v1.2.1-explorer.1.uf2)。按上文 BOOTSEL 步骤刷入，准备两张可用于测试的空白 `.CDR`，每种方式使用一张。
 
-Windows 支持分析见 [docs/roadmap.md](docs/roadmap.md)。
+| 资源管理器选项 | 操作 | 通过条件 |
+|---|---|---|
+| 用于 CD/DVD 播放器（Mastered） | 拖入一个文件，选择“完成刻录”。 | 向导完成。弹出并重新加载同一镜像后，能打开文件，读回的 SHA-256 与源文件相同。 |
+| 类似于 U 盘（Live File System） | 等向导完成格式化，复制一个文件，再修改或追加一个文件。固件模拟的格式化忙状态约为 10 分钟。 | 两次写入均成功。安全弹出并重新加载同一镜像后，文件内容与最后一次写入一致。 |
+
+在 PowerShell 中可用 `Get-FileHash -Algorithm SHA256` 分别核对原文件和光盘上的副本。如遇失败，记录 Windows 版本、刻录选项、错误码和发生步骤。USBPcap 可从插入设备前开始抓取，在 Wireshark 中按模拟器的 USB 地址过滤。对 Live File System，重点查看 `FORMAT UNIT`（04h）之后的 `TEST UNIT READY`、`READ TRACK INFORMATION`（52h）及首次 `WRITE(10)`（2Ah）。
 
 接手开发请先读 [AGENT.MD](AGENT.MD) 和 [TODO.MD](TODO.MD)。
 
@@ -257,9 +254,7 @@ Windows 支持分析见 [docs/roadmap.md](docs/roadmap.md)。
 ## 已知限制
 
 - 只模拟 CD 类介质，不模拟 DVD。
-- 不支持 UDF packet writing；Windows Live File System 未打通。
-- Windows 自带刻录不可用；请使用 ImgBurn。
-- 不支持在资源管理器里删除单个文件；等价操作是擦除后重写。
+- Windows 资源管理器的格式化、刻录、重新加载及文件级修改仍需实机验证。已有实机记录的 Windows 刻录工具为 ImgBurn。
 - exFAT 只支持挂载/读写，不在 MCU 上格式化；卡需先在 PC 上格式化为 exFAT。
 - 快速擦除只清首尾各 1 MiB，不是完整 700 MB 擦除。
 - 4x 是 USB 1.1 下可靠速度；8x 以上可能 underrun。

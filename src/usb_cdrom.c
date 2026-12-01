@@ -39,11 +39,15 @@ typedef enum {
     STAGE_IDLE = 0,
     STAGE_CBW,
     STAGE_DATA_IN,
+    STAGE_IN_ZLP,
+    STAGE_IN_HALTED,
     STAGE_DATA_OUT_CMD,
     STAGE_DATA_OUT_WRITE,
     STAGE_DISCARD,
     STAGE_STATUS,
     STAGE_ERROR,
+    STAGE_RESET_CLEAR_IN,
+    STAGE_RESET_CLEAR_OUT,
 } bot_stage_t;
 
 typedef enum {
@@ -57,6 +61,8 @@ static struct {
     uint8_t itf_num;
     uint8_t ep_in;
     uint8_t ep_out;
+    uint16_t in_packet_size;
+    uint8_t pending_ep;     /* owned bulk buffer, independent of TinyUSB busy */
 
     uint8_t cbw[BOT_CBW_SIZE] __attribute__((aligned(4)));
     uint8_t csw[BOT_CSW_SIZE] __attribute__((aligned(4)));
@@ -67,7 +73,9 @@ static struct {
 
     uint32_t tag;
     uint32_t total;
-    uint32_t done;
+    uint32_t done;           /* relevant IN bytes or processed OUT bytes */
+    uint32_t out_received;   /* includes data drained after a failed OUT */
+    uint16_t xfer_len;
     uint8_t dir_in;
     uint8_t cdb_len;
     uint8_t cdb[16];
@@ -75,7 +83,7 @@ static struct {
     uint8_t in_kind;
 
     uint32_t rd_lba;
-    uint32_t rd_blocks;
+    uint32_t rd_total;
     uint8_t *rd_buf;
     uint32_t rd_len;
     uint32_t rd_prefetch_off;
@@ -168,9 +176,17 @@ static void mark_activity(void)
 static void bot_error(void)
 {
     LOGF("BOT: protocol error");
+    s_usb.pending_ep = 0;
     s_usb.stage = STAGE_ERROR;
     usbd_edpt_stall(0, s_usb.ep_in);
     usbd_edpt_stall(0, s_usb.ep_out);
+}
+
+static void queue_xfer(uint8_t ep, uint8_t *buf, uint16_t len)
+{
+    s_usb.pending_ep = ep;
+    s_usb.xfer_len = len;
+    if (!usbd_edpt_xfer(0, ep, buf, len)) bot_error();
 }
 
 static void send_csw(uint8_t status)
@@ -214,31 +230,44 @@ static void send_csw(uint8_t status)
         s_trace[s_trace_active].ascq = sn->ascq;
     }
     s_usb.stage = STAGE_STATUS;
-    (void)usbd_edpt_xfer(0, s_usb.ep_in, s_usb.csw, BOT_CSW_SIZE);
+    queue_xfer(s_usb.ep_in, s_usb.csw, BOT_CSW_SIZE);
 }
 
 static void finish_ok(void)
 {
-    send_csw(BOT_STATUS_PASSED);
+    /* A full final packet does not terminate the host's longer IN request.
+       The CSW is a separate transfer and must never become its last packet. */
+    if (s_usb.dir_in && s_usb.done < s_usb.total &&
+        s_usb.done % s_usb.in_packet_size == 0) {
+        s_usb.stage = STAGE_IN_ZLP;
+        queue_xfer(s_usb.ep_in, s_usb.scsi_buf, 0);
+    } else {
+        send_csw(BOT_STATUS_PASSED);
+    }
 }
 
 static void finish_fail(void)
 {
-    send_csw(BOT_STATUS_FAILED);
+    if (s_usb.dir_in && s_usb.done < s_usb.total) {
+        s_usb.stage = STAGE_IN_HALTED;
+        usbd_edpt_stall(0, s_usb.ep_in);
+    } else {
+        send_csw(BOT_STATUS_FAILED);
+    }
 }
 
 static void start_discard(bool fail_after)
 {
     s_usb.failure_pending = fail_after;
     s_usb.stage = STAGE_DISCARD;
-    uint32_t remaining = s_usb.total > s_usb.done ? s_usb.total - s_usb.done : 0;
+    uint32_t remaining = s_usb.total - s_usb.out_received;
     uint32_t chunk = remaining > IO_CHUNK ? IO_CHUNK : remaining;
     if (chunk == 0) {
         if (fail_after) finish_fail();
         else finish_ok();
         return;
     }
-    (void)usbd_edpt_xfer(0, s_usb.ep_out, s_usb.io, (uint16_t)chunk);
+    queue_xfer(s_usb.ep_out, s_usb.io, (uint16_t)chunk);
 }
 
 static void send_meta_in(uint32_t len)
@@ -249,7 +278,7 @@ static void send_meta_in(uint32_t len)
     }
     s_usb.in_kind = IN_META;
     s_usb.stage = STAGE_DATA_IN;
-    (void)usbd_edpt_xfer(0, s_usb.ep_in, s_usb.scsi_buf, (uint16_t)len);
+    queue_xfer(s_usb.ep_in, s_usb.scsi_buf, (uint16_t)len);
 }
 
 static bool read_chunk_into(uint8_t *buf, uint32_t off, uint32_t len)
@@ -258,8 +287,18 @@ static bool read_chunk_into(uint8_t *buf, uint32_t off, uint32_t len)
         return false;
     }
     uint32_t blocks = len / SCSI_SECTOR_SIZE;
+    /* scsi_read_params accepts virtual lead-in/out LBAs. Test the base
+       before adding the chunk offset, which can wrap a virtual LBA near UINT32_MAX. */
+    if (s_usb.rd_lba >= media_get()->capacity_lba) {
+        memset(buf, 0, len);
+        return true;
+    }
     uint32_t lba = s_usb.rd_lba + off / SCSI_SECTOR_SIZE;
-    return media_read_blocks(lba, buf, blocks);
+    if (!media_read_blocks(lba, buf, blocks)) {
+        scsi_set_sense(0x03, 0x11, 0x00); /* MEDIUM ERROR / UNRECOVERED READ ERROR */
+        return false;
+    }
+    return true;
 }
 
 static void start_read_xfer(void)
@@ -267,7 +306,7 @@ static void start_read_xfer(void)
     s_usb.in_kind = IN_READ;
     s_usb.stage = STAGE_DATA_IN;
     mark_activity();
-    (void)usbd_edpt_xfer(0, s_usb.ep_in, s_usb.rd_buf, (uint16_t)s_usb.rd_len);
+    queue_xfer(s_usb.ep_in, s_usb.rd_buf, (uint16_t)s_usb.rd_len);
 }
 
 static void prefetch_read(void)
@@ -275,10 +314,10 @@ static void prefetch_read(void)
     if (s_usb.rd_prefetch_ready || s_usb.rd_prefetch_failed) {
         return;
     }
-    if (s_usb.rd_prefetch_off >= s_usb.total) {
+    if (s_usb.rd_prefetch_off >= s_usb.rd_total) {
         return;
     }
-    uint32_t len = s_usb.total - s_usb.rd_prefetch_off;
+    uint32_t len = s_usb.rd_total - s_usb.rd_prefetch_off;
     if (len > IO_CHUNK) {
         len = IO_CHUNK;
     }
@@ -294,44 +333,50 @@ static void prefetch_read(void)
 
 static void arm_write_chunk(void)
 {
-    uint32_t remaining = s_usb.total - s_usb.done;
+    uint32_t remaining = s_usb.total - s_usb.out_received;
     uint32_t chunk = remaining > s_usb.wr_chunk_max ? s_usb.wr_chunk_max : remaining;
     if (chunk == 0) {
         finish_ok();
         return;
     }
     s_usb.stage = STAGE_DATA_OUT_WRITE;
-    (void)usbd_edpt_xfer(0, s_usb.ep_out, s_usb.wr_buf, (uint16_t)chunk);
+    queue_xfer(s_usb.ep_out, s_usb.wr_buf, (uint16_t)chunk);
 }
 
 static void handle_write_data(uint32_t xferred)
 {
     uint32_t blocks = xferred / s_usb.wr_src_size;
-    if (blocks == 0 || (xferred % s_usb.wr_src_size) != 0) {
-        /* A short packet ended the transfer before a full source sector. */
-        s_usb.done += xferred;
+    if (xferred != s_usb.xfer_len || blocks == 0 || (xferred % s_usb.wr_src_size) != 0) {
+        /* A short OUT packet ended the host data phase early. */
         finish_fail();
         return;
     }
 
     uint32_t lba = s_usb.wr_lba + (s_usb.done / s_usb.wr_src_size);
     uint8_t *buf = s_usb.wr_buf;
-    s_usb.done += xferred;
 
     /* Start the next USB OUT before writing this chunk.  The host fills the
        alternate buffer while the SD card is programming the current one. */
-    if (s_usb.done < s_usb.total) {
+    if (s_usb.out_received < s_usb.total) {
         s_usb.wr_buf = (buf == s_usb.io) ? s_usb.io2 : s_usb.io;
         arm_write_chunk();
+        if (s_usb.stage == STAGE_ERROR) return;
     }
 
     if (!media_write_raw_blocks(lba, buf, blocks, s_usb.wr_src_size)) {
         LOGF("WRITE failed lba=%lu blocks=%lu", (unsigned long)lba,
              (unsigned long)blocks);
         scsi_set_sense(0x03, 0x0C, 0x00); /* MEDIUM ERROR / WRITE ERROR */
-        finish_fail();
+        if (s_usb.out_received < s_usb.total) {
+            /* The next OUT is already armed. Drain it and any remainder. */
+            s_usb.failure_pending = true;
+            s_usb.stage = STAGE_DISCARD;
+        } else {
+            finish_fail();
+        }
         return;
     }
+    s_usb.done += xferred;
     mark_activity();
     if (s_usb.done >= s_usb.total) {
         finish_ok();
@@ -388,21 +433,24 @@ static void start_write(void)
 
 static void start_read(void)
 {
-    if (!scsi_read_params(s_usb.cdb, &s_usb.rd_lba, &s_usb.rd_blocks)) {
+    uint32_t blocks;
+    if (!scsi_read_params(s_usb.cdb, &s_usb.rd_lba, &blocks)) {
         finish_fail();
         return;
     }
-    if (s_usb.total == 0 || s_usb.rd_blocks == 0) {
+    if (s_usb.total == 0 || blocks == 0) {
         finish_ok();
         return;
     }
-    if (s_usb.total != s_usb.rd_blocks * SCSI_SECTOR_SIZE) {
+    uint64_t bytes = (uint64_t)blocks * SCSI_SECTOR_SIZE;
+    if (bytes > s_usb.total) {
         finish_fail();
         return;
     }
     s_usb.done = 0;
     s_usb.rd_buf = s_usb.io;
-    s_usb.rd_len = s_usb.total > IO_CHUNK ? IO_CHUNK : s_usb.total;
+    s_usb.rd_total = (uint32_t)bytes;
+    s_usb.rd_len = s_usb.rd_total > IO_CHUNK ? IO_CHUNK : s_usb.rd_total;
     s_usb.rd_prefetch_off = s_usb.rd_len;
     s_usb.rd_prefetch_len = 0;
     s_usb.rd_prefetch_ready = false;
@@ -428,7 +476,7 @@ static void start_cmd_out(void)
         return;
     }
     s_usb.stage = STAGE_DATA_OUT_CMD;
-    (void)usbd_edpt_xfer(0, s_usb.ep_out, s_usb.out_cmd, (uint16_t)s_usb.total);
+    queue_xfer(s_usb.ep_out, s_usb.out_cmd, (uint16_t)s_usb.total);
 }
 
 static void handle_cbw(void)
@@ -443,6 +491,7 @@ static void handle_cbw(void)
     s_usb.dir_in = (s_usb.cbw[12] & 0x80) ? 1 : 0;
     s_usb.cdb_len = s_usb.cbw[14] & 0x1F;
     s_usb.done = 0;
+    s_usb.out_received = 0;
     s_usb.in_kind = IN_NONE;
     s_usb.failure_pending = false;
     mark_activity();
@@ -497,15 +546,6 @@ static void handle_cbw(void)
         finish_fail();
         return;
     }
-    if (s_usb.total == 0 || rsp == 0) {
-        if (s_usb.total > 0) {
-            /* Host asked for IN data but the command has no response. */
-            finish_fail();
-        } else {
-            finish_ok();
-        }
-        return;
-    }
     uint32_t n = (uint32_t)rsp;
     if (n > s_usb.total) {
         n = s_usb.total;
@@ -521,7 +561,7 @@ static void arm_cbw(void)
         return;
     }
     s_usb.stage = STAGE_CBW;
-    (void)usbd_edpt_xfer(0, s_usb.ep_out, s_usb.cbw, BOT_CBW_SIZE);
+    queue_xfer(s_usb.ep_out, s_usb.cbw, BOT_CBW_SIZE);
 }
 
 /* ---- TinyUSB class driver -------------------------------------------- */
@@ -547,6 +587,7 @@ static void cdrom_reset(uint8_t rhport)
     (void)rhport;
     s_usb.ep_in = 0;
     s_usb.ep_out = 0;
+    s_usb.pending_ep = 0;
     s_usb.stage = STAGE_IDLE;
     s_usb.total = 0;
     s_usb.done = 0;
@@ -570,6 +611,12 @@ static uint16_t cdrom_open(uint8_t rhport, const tusb_desc_interface_t *itf_desc
                              &s_usb.ep_out, &s_usb.ep_in)) {
         return 0;
     }
+    const tusb_desc_endpoint_t *in = (const tusb_desc_endpoint_t *)tu_desc_next(itf_desc);
+    if (in->bEndpointAddress != s_usb.ep_in) {
+        in = (const tusb_desc_endpoint_t *)tu_desc_next(in);
+    }
+    s_usb.in_packet_size = tu_edpt_packet_size(in);
+    if (!s_usb.in_packet_size) return 0;
     s_usb.itf_num = itf_desc->bInterfaceNumber;
     s_usb.stage = STAGE_IDLE;
     LOGF("USB: MSC CD-ROM interface opened (IN=%02X OUT=%02X)",
@@ -585,48 +632,65 @@ static bool cdrom_control_xfer_cb(uint8_t rhport, uint8_t stage,
         return true;
     }
 
-    /* Let TinyUSB clear the halt first; we only need to restart the BOT. */
+    /* usbd.c has already cleared STALL and busy and requested DATA0. */
     if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
         request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_ENDPOINT &&
         request->bRequest == TUSB_REQ_CLEAR_FEATURE &&
         request->wValue == TUSB_REQ_FEATURE_EDPT_HALT) {
         uint8_t ep = tu_u16_low(request->wIndex);
-        if (s_usb.stage == STAGE_ERROR) {
-            s_usb.stage = STAGE_IDLE;
-            s_usb.total = 0;
-            s_usb.done = 0;
-            scsi_bot_reset();
-            arm_cbw();
-        } else if (ep == s_usb.ep_out && s_usb.stage == STAGE_CBW &&
-                   !usbd_edpt_busy(rhport, ep)) {
+        if (ep != s_usb.ep_in && ep != s_usb.ep_out) return false;
+        if (ep == s_usb.pending_ep) {
+            /* RP2 clear_stall leaves an armed DPRAM buffer with its old PID.
+               Disarm it before queuing the replacement with DATA0. */
+            usbd_edpt_stall(rhport, ep);
+            usbd_edpt_clear_stall(rhport, ep);
+            s_usb.pending_ep = 0;
+            if (s_usb.stage == STAGE_CBW) arm_cbw();
+            else if (s_usb.stage == STAGE_STATUS) queue_xfer(ep, s_usb.csw, BOT_CSW_SIZE);
+            else if (s_usb.stage != STAGE_RESET_CLEAR_IN && s_usb.stage != STAGE_RESET_CLEAR_OUT) {
+                /* Mid-data clear: a partially sent chunk cannot be replayed. */
+                bot_error();
+            }
+        } else if (s_usb.stage == STAGE_ERROR) {
+            /* BOT 6.6.1: an invalid CBW requires class reset first. */
+            usbd_edpt_stall(rhport, ep);
+        } else if (s_usb.stage == STAGE_IN_HALTED && ep == s_usb.ep_in) {
+            send_csw(BOT_STATUS_FAILED);
+        }
+        if (s_usb.stage == STAGE_RESET_CLEAR_IN && ep == s_usb.ep_in) {
+            s_usb.stage = STAGE_RESET_CLEAR_OUT;
+        } else if (s_usb.stage == STAGE_RESET_CLEAR_OUT && ep == s_usb.ep_out) {
             arm_cbw();
         }
         return true;
     }
 
-    if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_CLASS) {
+    if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_CLASS ||
+        request->bmRequestType_bit.recipient != TUSB_REQ_RCPT_INTERFACE ||
+        request->wIndex != s_usb.itf_num) {
         return false;
     }
 
     switch (request->bRequest) {
     case MSC_REQ_GET_MAX_LUN: {
-        if (request->wValue != 0 || request->wLength != 1) {
+        if (request->bmRequestType_bit.direction != TUSB_DIR_IN ||
+            request->wValue != 0 || request->wLength != 1) {
             return false;
         }
         uint8_t max_lun = 0;
         return tud_control_xfer(rhport, request, &max_lun, 1);
     }
     case MSC_REQ_RESET: {
-        if (request->wValue != 0 || request->wLength != 0) {
+        if (request->bmRequestType_bit.direction != TUSB_DIR_OUT ||
+            request->wValue != 0 || request->wLength != 0) {
             return false;
         }
-        s_usb.stage = STAGE_IDLE;
+        /* The reset itself must preserve endpoint halts and data toggles.
+           BOT reset recovery then clears Bulk-IN followed by Bulk-OUT. */
+        s_usb.stage = STAGE_RESET_CLEAR_IN;
         s_usb.total = 0;
         s_usb.done = 0;
         scsi_bot_reset();
-        usbd_edpt_clear_stall(rhport, s_usb.ep_in);
-        usbd_edpt_clear_stall(rhport, s_usb.ep_out);
-        arm_cbw();
         return tud_control_status(rhport, request);
     }
     default:
@@ -637,7 +701,14 @@ static bool cdrom_control_xfer_cb(uint8_t rhport, uint8_t stage,
 static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
                           uint32_t xferred_bytes)
 {
-    (void)result;
+    (void)rhport;
+    if (ep_addr != s_usb.pending_ep) return true;
+    s_usb.pending_ep = 0;
+    if (s_usb.stage == STAGE_RESET_CLEAR_IN || s_usb.stage == STAGE_RESET_CLEAR_OUT) return true;
+    if (result != XFER_RESULT_SUCCESS) {
+        bot_error();
+        return true;
+    }
     if (ep_addr == s_usb.ep_out && s_usb.stage == STAGE_CBW) {
         if (xferred_bytes != BOT_CBW_SIZE) {
             bot_error();
@@ -648,16 +719,13 @@ static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
     }
 
     if (s_usb.stage == STAGE_DATA_IN && ep_addr == s_usb.ep_in) {
-        if (s_usb.in_kind == IN_META) {
-            s_usb.done = xferred_bytes;
+        s_usb.done += xferred_bytes;
+        if (xferred_bytes != s_usb.xfer_len) {
+            finish_fail();
+        } else if (s_usb.in_kind == IN_META) {
             finish_ok();
         } else if (s_usb.in_kind == IN_READ) {
-            if (xferred_bytes != s_usb.rd_len) {
-                finish_fail();
-                return true;
-            }
-            s_usb.done += xferred_bytes;
-            if (s_usb.done >= s_usb.total) {
+            if (s_usb.done >= s_usb.rd_total) {
                 finish_ok();
                 return true;
             }
@@ -668,7 +736,7 @@ static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
             if (!s_usb.rd_prefetch_ready) {
                 /* Fallback: read the next chunk synchronously. */
                 uint32_t off = s_usb.done;
-                uint32_t len = s_usb.total - off;
+                uint32_t len = s_usb.rd_total - off;
                 if (len > IO_CHUNK) len = IO_CHUNK;
                 uint8_t *buf = (s_usb.rd_buf == s_usb.io) ? s_usb.io2 : s_usb.io;
                 if (!read_chunk_into(buf, off, len)) {
@@ -694,9 +762,15 @@ static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
         return true;
     }
 
+    if (s_usb.stage == STAGE_IN_ZLP) {
+        if (xferred_bytes == 0) send_csw(BOT_STATUS_PASSED);
+        else bot_error();
+        return true;
+    }
+
+    if (ep_addr == s_usb.ep_out) s_usb.out_received += xferred_bytes;
     if (s_usb.stage == STAGE_DATA_OUT_CMD && ep_addr == s_usb.ep_out) {
-        s_usb.done += xferred_bytes;
-        if (s_usb.done < s_usb.total) {
+        if (s_usb.out_received < s_usb.total) {
             /* out_cmd fits in one transfer by construction */
             finish_fail();
             return true;
@@ -704,6 +778,7 @@ static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
         if (scsi_out_command(s_usb.cdb, s_usb.out_cmd, s_usb.total) < 0) {
             finish_fail();
         } else {
+            s_usb.done = s_usb.out_received;
             finish_ok();
         }
         return true;
@@ -715,8 +790,10 @@ static bool cdrom_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result,
     }
 
     if (s_usb.stage == STAGE_DISCARD && ep_addr == s_usb.ep_out) {
-        s_usb.done += xferred_bytes;
-        if (s_usb.done < s_usb.total) {
+        if (!s_usb.failure_pending) s_usb.done += xferred_bytes;
+        if (xferred_bytes < s_usb.xfer_len) {
+            finish_fail();
+        } else if (s_usb.out_received < s_usb.total) {
             start_discard(s_usb.failure_pending);
         } else if (s_usb.failure_pending) {
             finish_fail();

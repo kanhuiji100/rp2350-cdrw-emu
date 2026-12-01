@@ -11,9 +11,10 @@ For high-capacity DVD/BD and USB 2.0 performance, use
       protocol sync currently has host-test + firmware build coverage only.
 - [ ] Capture Windows Explorer live-FS formatting on the RP2350 and compare
       post-FORMAT `READ TRACK`/`WRITE` with the real-drive capture.
-- [ ] Inspect TinyUSB BOT failed-IN handling in `src/usb_cdrom.c`; unlike
-      Linux FunctionFS, TinyUSB can stall endpoints, so a protocol-correct
-      error path is possible.
+- [x] Cover TinyUSB failed-IN halt/clear/CSW, short successful IN and reset
+      recovery with host tests. Verify the same ordering with USBPcap on hardware.
+- [ ] On `1.2.1-explorer.1`, burn and reload separate Mastered and Live File
+      System images in Explorer. Compare file hashes as described in the README.
 
 ## P1 — Hardware validation of v1.2.0
 
@@ -29,11 +30,11 @@ For high-capacity DVD/BD and USB 2.0 performance, use
 - [ ] Add host tests for:
   - [ ] A4 REPORT KEY response
   - [ ] GET EVENT 0x5A/0x5E
-  - [ ] async BLANK/FORMAT TUR (`2/04/07`, `2/04/04`)
+  - [x] async BLANK/FORMAT TUR (`2/04/07`, `2/04/04`)
   - [ ] complete DiscInfo 34 / blank 36
   - [ ] TOC control/lead-out and TOC-before-write failure
-  - [ ] Track 48 blank / 36 complete
-  - [ ] format capacities 358400 + 295264
+  - [x] Track 48 blank / 36 formatted
+  - [x] format capacities 358400 + 295264
 - [ ] Verify `tools/cdrw.py` v2 metadata with old v1 images.
 
 ## P2 — Performance and robustness
