@@ -81,6 +81,7 @@ class CdrwToolTests(unittest.TestCase):
                     raw = struct.pack("<8sHHIIII16x", b"RPCDRW01", version, flags, 512, data, 0, 0)
                     meta = cdrw.Meta.from_bytes(with_crc(raw))
                     self.assertEqual(meta.session_starts, (0,))
+                    self.assertEqual(meta.track_modes, (1,))
                     self.assertEqual(meta.data_lba, expected_extent)
                     self.assertEqual(meta.nwa, expected_extent)
                     self.assertEqual(meta.complete, bool(flags & cdrw.FLAG_COMPLETE))
@@ -104,6 +105,30 @@ class CdrwToolTests(unittest.TestCase):
         cdrw.blank_image(img)
         self.assertEqual(cdrw.meta_path(img).stat().st_size, 48)
         self.assertEqual(cdrw.read_meta(img).session_count, 0)
+
+    def test_xa_table_roundtrip(self) -> None:
+        for modes in ((2,), (1, 2), (2, 1) * 49 + (2,)):
+            count = len(modes)
+            starts = tuple(range(count))
+            meta = cdrw.Meta(512, count, count, flags=0, session_starts=starts, track_modes=modes)
+            prefix = struct.pack("<8sHHIIIII12x", b"RPCDRW01", 4, 0, 512, count, count, count - 1, count)
+            entries = [start | (0x80000000 if mode == 2 else 0) for start, mode in zip(starts, modes)]
+            raw = with_crc(prefix + struct.pack(f"<{count}I", *entries))
+            self.assertEqual(meta.to_bytes(), raw)
+            self.assertEqual(cdrw.Meta.from_bytes(raw), meta)
+            img = self.dir / "xa.cdr"
+            img.touch()
+            cdrw.meta_path(img).write_bytes(raw)
+            self.assertEqual(cdrw.read_meta(img, strict=True), meta)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cdrw.print_info(img)
+            self.assertIn("XA Form 1, format 20h", output.getvalue())
+            # Bit 30 is part of the LBA. Out-of-range entries fail even with a valid CRC.
+            corrupt = bytearray(raw[:-4])
+            corrupt[47] |= 0x40
+            with self.assertRaises(ValueError):
+                cdrw.Meta.from_bytes(with_crc(corrupt))
 
     def test_invalid_multisession_sidecar_preserved(self) -> None:
         img = self.dir / "damaged.cdr"

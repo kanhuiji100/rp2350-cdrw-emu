@@ -46,18 +46,16 @@ bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks)
     memcpy(dst, g_disc + lba * 2048, blocks * 2048);
     return true;
 }
-bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
+media_write_result_t media_write_sectors(uint32_t lba, const void *src, uint32_t blocks,
+                                        uint32_t size, media_sector_mode_t mode)
 {
+    (void)mode;
+    if (size != 2048) return MEDIA_WRITE_BAD_FORMAT;
+    if (lba == g_fail_write_lba) return MEDIA_WRITE_ERROR;
     memcpy(g_disc + lba * 2048, src, blocks * 2048);
     g_last_write_lba = lba;
     g_last_write_blocks = blocks;
-    return true;
-}
-bool media_write_raw_blocks(uint32_t lba, const void *src, uint32_t blocks, uint32_t bs)
-{
-    if (lba == g_fail_write_lba) return false;
-    (void)bs;
-    return media_write_blocks(lba, src, blocks);
+    return MEDIA_WRITE_OK;
 }
 bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
@@ -67,7 +65,7 @@ media_operation_t media_operation(void) { return MEDIA_IDLE; }
 bool media_start_operation(media_operation_t op, uint32_t blocks) { (void)op; (void)blocks; return true; }
 void media_step_operation(void) {}
 bool media_close_session(bool f) { (void)f; return true; }
-bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
+bool media_reserve_track(uint32_t l, uint32_t b, bool xa) { (void)l; (void)b; (void)xa; return true; }
 bool media_sync(void) { return true; }
 bool media_save_meta(void) { return true; }
 uint32_t media_default_capacity_lba(void) { return 100; }
@@ -456,6 +454,13 @@ static void test_write_pipeline_failure(void)
     assert(!g_in_pending && g_out_pending && g_out_len == 2048);
     assert(send_out(block, 2048));
     expect_csw(1, 17 * 2048);
+    assert(scsi_get_sense()->key == 3 && scsi_get_sense()->asc == 0x0C);
+    wait_cbw();
+    write[8] = 1;
+    send_cbw(write, sizeof(write), 2352, false);
+    assert(send_out(block, 2352));
+    expect_csw(1, 2352);
+    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x64);
     wait_cbw();
 }
 

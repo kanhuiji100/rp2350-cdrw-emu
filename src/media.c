@@ -100,9 +100,11 @@ static bool decode_meta(size_t size)
         return false;
     }
 
-    if (meta.version == CDRW_META_VERSION_SESSIONS) {
+    bool xa_table = meta.version == CDRW_META_VERSION_XA;
+    bool has_table = xa_table || meta.version == CDRW_META_VERSION_SESSIONS;
+    if (has_table) {
         uint32_t count = meta.reserved[0];
-        if (count < 2 || count > MEDIA_MAX_SESSIONS ||
+        if (count < (xa_table ? 1u : 2u) || count > MEDIA_MAX_SESSIONS ||
             size != sizeof(meta) + count * sizeof(uint32_t) ||
             (meta.flags & (CDRW_META_FLAG_BLANK | CDRW_META_FLAG_FORMATTED)) ||
             ((meta.flags & CDRW_META_FLAG_COMPLETE) && (meta.flags & CDRW_META_FLAG_SESSION_OPEN)) ||
@@ -112,8 +114,12 @@ static bool decode_meta(size_t size)
             return false;
         }
         memcpy(s_status.session_starts, s_scratch + META_PREFIX_SIZE, count * sizeof(uint32_t));
-        for (uint32_t i = 1; i < count; ++i) {
-            if (s_status.session_starts[i] <= s_status.session_starts[i - 1]) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (xa_table) {
+                s_status.session_xa[i] = (s_status.session_starts[i] & CDRW_META_XA_BIT) != 0;
+                s_status.session_starts[i] &= ~CDRW_META_XA_BIT;
+            }
+            if (i && s_status.session_starts[i] <= s_status.session_starts[i - 1]) return false;
         }
         if (s_status.session_starts[count - 1] != meta.track_start) return false;
         s_status.session_count = (uint8_t)count;
@@ -139,8 +145,7 @@ static bool decode_meta(size_t size)
         /* Older finalized sidecars could omit the recorded extent. */
         s_status.data_lba = s_status.capacity_lba;
     }
-    if (s_status.formatted || (meta.version != CDRW_META_VERSION_SESSIONS &&
-                               s_status.track_start >= s_status.data_lba)) {
+    if (s_status.formatted || (!has_table && s_status.track_start >= s_status.data_lba)) {
         s_status.track_start = 0;
     }
     /* Sequential images have no physical inter-session gaps. In particular,
@@ -425,11 +430,18 @@ static bool meta_write_for_current(void)
     meta.nwa = s_status.nwa;
     meta.track_start = s_status.track_start;
     size_t table_size = 0;
-    if (s_status.session_count > 1) {
+    if (s_status.session_count > 1 || (s_status.session_count && s_status.session_xa[0])) {
         meta.version = CDRW_META_VERSION_SESSIONS;
         meta.reserved[0] = s_status.session_count;
         table_size = s_status.session_count * sizeof(uint32_t);
-        memcpy(s_scratch + META_PREFIX_SIZE, s_status.session_starts, table_size);
+        for (uint32_t i = 0; i < s_status.session_count; i++) {
+            uint32_t entry = s_status.session_starts[i];
+            if (s_status.session_xa[i]) {
+                entry |= CDRW_META_XA_BIT;
+                meta.version = CDRW_META_VERSION_XA;
+            }
+            memcpy(s_scratch + META_PREFIX_SIZE + i * sizeof(entry), &entry, sizeof(entry));
+        }
     }
     memcpy(s_scratch, &meta, META_PREFIX_SIZE);
     size_t crc_offset = META_PREFIX_SIZE + table_size;
@@ -546,19 +558,17 @@ bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks)
     return true;
 }
 
-static void open_session(void)
+static void open_session(bool xa)
 {
     s_status.track_start = s_status.nwa;
+    s_status.session_xa[s_status.session_count] = xa;
     s_status.session_starts[s_status.session_count++] = s_status.track_start;
     s_status.blank = false;
     s_status.session_open = true;
 }
 
-bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
+static bool write_payload(uint32_t lba, const void *src, uint32_t blocks, bool xa)
 {
-    if (!media_can_write(lba, blocks) || !src) {
-        return false;
-    }
     if (!seek_file((FSIZE_t)lba * MEDIA_SECTOR_SIZE)) {
         LOGF("media: write seek failed lba=%lu", (unsigned long)lba);
         return false;
@@ -573,7 +583,13 @@ bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
         return false;
     }
 
-    if (!s_status.formatted && !s_status.session_open) open_session();
+    if (!s_status.formatted) {
+        if (!s_status.session_open) open_session(xa);
+        else if (s_status.track_start == s_status.data_lba) {
+            /* A reservation acquires its definitive type with its first payload. */
+            s_status.session_xa[s_status.session_count - 1] = xa;
+        }
+    }
     uint32_t end = lba + blocks;
     if (end > s_status.data_lba) {
         s_status.data_lba = end;
@@ -584,66 +600,65 @@ bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks)
     return true;
 }
 
-static bool decode_source_block(uint32_t source_size, const uint8_t *src,
-                                uint8_t out[MEDIA_SECTOR_SIZE])
+/* These envelopes carry a complete data frame, a Mode 2 body without its
+ * sync/header, or just the XA subheader and data. Only user data is stored. */
+static int payload_offset(const uint8_t *src, uint32_t source_size)
 {
+    static const uint8_t sync[12] = {0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0};
+    unsigned header = 0;
     switch (source_size) {
-    case 2048:
-        memcpy(out, src, MEDIA_SECTOR_SIZE);
-        return true;
     case 2352:
     case 2368:
-    case 2448: {
-        /* 2352-byte raw data sector: sync(12)+header(4)+data... */
-        uint8_t mode = src[15];
-        uint32_t off = (mode & 0x20) ? 24 : 16;
-        memcpy(out, src + off, MEDIA_SECTOR_SIZE);
-        return true;
-    }
-    case 2336:
-    case 2324:
-        memcpy(out, src, MEDIA_SECTOR_SIZE);
-        return true;
+    case 2448:
+        if (memcmp(src, sync, sizeof(sync)) != 0) return -1;
+        if (src[15] == 1) return 16;
+        if (src[15] != 2) return -1;
+        header = 16;
+        break;
     case 2056:
-        memcpy(out, src + 8, MEDIA_SECTOR_SIZE);
-        return true;
     case 2332:
-        memcpy(out, src + 8, MEDIA_SECTOR_SIZE);
-        return true;
+    case 2336:
+        break;
     default:
-        return false;
+        return -1;
     }
+    const uint8_t *sub = src + header;
+    if (memcmp(sub, sub + 4, 4) || (sub[2] & 0x20)) return -1;
+    return (int)header + 8;
 }
 
-bool media_write_raw_blocks(uint32_t lba, const void *src, uint32_t blocks,
-                            uint32_t source_block_size)
+media_write_result_t media_write_sectors(uint32_t lba, const void *src, uint32_t blocks,
+                                        uint32_t source_size, media_sector_mode_t mode)
 {
-    if (!media_can_write(lba, blocks) || !src || blocks == 0) {
-        return false;
-    }
-    if (source_block_size == MEDIA_SECTOR_SIZE) {
-        return media_write_blocks(lba, src, blocks);
-    }
-    const uint8_t *in = (const uint8_t *)src;
-    uint32_t done = 0;
-    while (done < blocks) {
-        uint32_t batch = blocks - done;
-        if (batch > DECODE_BATCH) {
-            batch = DECODE_BATCH;
+    if (!src || !media_can_write(lba, blocks)) return MEDIA_WRITE_ERROR;
+    bool recorded = s_status.session_open && s_status.data_lba > s_status.track_start;
+    bool previous_xa = s_status.session_open && s_status.session_xa[s_status.session_count - 1];
+    bool xa = mode == MEDIA_XA_FORM1 || (mode == MEDIA_MODE_AUTO && previous_xa);
+    const uint8_t *in = src;
+    int offset = 0;
+    if (source_size != MEDIA_SECTOR_SIZE) {
+        offset = payload_offset(in, source_size);
+        if (offset < 0) return MEDIA_WRITE_BAD_FORMAT;
+        xa = offset != 16;
+        if (mode != MEDIA_MODE_AUTO && xa != (mode == MEDIA_XA_FORM1)) return MEDIA_WRITE_BAD_FORMAT;
+        /* Validate the entire supplied chunk before its first FatFs write. */
+        for (uint32_t i = 1; i < blocks; ++i) {
+            if (payload_offset(in + (size_t)i * source_size, source_size) != offset)
+                return MEDIA_WRITE_BAD_FORMAT;
         }
-        for (uint32_t i = 0; i < batch; i++) {
-            if (!decode_source_block(source_block_size,
-                                     in + (done + i) * source_block_size,
-                                     s_decode + i * MEDIA_SECTOR_SIZE)) {
-                return false;
-            }
-        }
-        if (!media_write_blocks(lba + done, s_decode, batch)) {
-            return false;
-        }
-        done += batch;
     }
-    return true;
+    if ((s_status.formatted && xa) || (recorded && previous_xa != xa)) return MEDIA_WRITE_BAD_FORMAT;
+    if (!offset) return write_payload(lba, src, blocks, xa) ? MEDIA_WRITE_OK : MEDIA_WRITE_ERROR;
+    while (blocks) {
+        uint32_t batch = blocks < DECODE_BATCH ? blocks : DECODE_BATCH;
+        for (uint32_t i = 0; i < batch; ++i, in += source_size) {
+            memcpy(s_decode + i * MEDIA_SECTOR_SIZE, in + offset, MEDIA_SECTOR_SIZE);
+        }
+        if (!write_payload(lba, s_decode, batch, xa)) return MEDIA_WRITE_ERROR;
+        lba += batch;
+        blocks -= batch;
+    }
+    return MEDIA_WRITE_OK;
 }
 
 bool media_start_operation(media_operation_t op, uint32_t blocks)
@@ -688,6 +703,7 @@ void media_step_operation(void)
     s_status.track_start = 0;
     s_status.session_count = formatted ? 1 : 0;
     memset(s_status.session_starts, 0, sizeof(s_status.session_starts));
+    memset(s_status.session_xa, 0, sizeof(s_status.session_xa));
     s_meta_dirty = true;
     s_operation = MEDIA_IDLE;
     if (!media_save_meta()) s_operation = MEDIA_FORMAT_ERROR;
@@ -745,7 +761,7 @@ bool media_close_session(bool finalize)
     return media_sync();
 }
 
-bool media_reserve_track(uint32_t lba, uint32_t blocks)
+bool media_reserve_track(uint32_t lba, uint32_t blocks, bool xa)
 {
     if (s_operation != MEDIA_IDLE || !s_status.present || !s_status.writable || s_status.write_protected ||
         (uint64_t)lba + blocks > s_status.capacity_lba) return false;
@@ -755,7 +771,7 @@ bool media_reserve_track(uint32_t lba, uint32_t blocks)
     if (s_status.session_open) return lba == s_status.nwa || lba == s_status.track_start;
     if (lba != s_status.nwa || lba >= s_status.capacity_lba ||
         s_status.session_count == MEDIA_MAX_SESSIONS) return false;
-    open_session();
+    open_session(xa);
     s_meta_dirty = true;
     LOGF("media: reserve track lba=%lu blocks=%lu", (unsigned long)lba,
          (unsigned long)blocks);

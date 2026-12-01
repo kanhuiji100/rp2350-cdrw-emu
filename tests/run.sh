@@ -48,6 +48,18 @@ PY
     ./build-host/fatfs_smoke "$tmp/sd.img" | tee "$tmp/fatfs.out"
     grep -q "hello.txt (12): hello world" "$tmp/fatfs.out"
     grep -q "f_expand 4MiB: 0" "$tmp/fatfs.out"
+    # Read the actual 99-track firmware sidecar with the offline image tool.
+    mcopy -i "$tmp/sd.img@@1M" ::/discs/XA.CDR.meta "$tmp/XA.CDR.meta"
+    PYTHONPATH=tools python3 - "$tmp/XA.CDR" <<'PYMETA'
+from pathlib import Path
+import sys
+import cdrw
+image = Path(sys.argv[1])
+meta = cdrw.read_meta(image, strict=True)
+assert meta.session_starts == tuple(range(99))
+assert meta.track_modes == (1, 2) * 49 + (1,)
+assert cdrw.meta_path(image).read_bytes() == meta.to_bytes()
+PYMETA
     echo "fatfs smoke: all passed"
 else
     ./build-host/fatfs_smoke

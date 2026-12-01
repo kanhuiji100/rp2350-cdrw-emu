@@ -3,7 +3,7 @@
 Create, import, inspect and blank virtual CD-RW images for the RP2350 CD-RW
 emulator.
 
-A .CDR image is a raw sequence of 2048-byte Mode-1 user sectors.  Its sidecar
+A .CDR image is a raw sequence of 2048-byte Mode 1 or XA Form 1 user sectors.  Its sidecar
 .CDR.meta file stores the tiny MMC state block that the firmware also uses.
 The image itself can be written by any optical burning application; this tool
 is for preparing discs and moving ISO images onto the SD card offline.
@@ -24,6 +24,8 @@ SECTOR = 2048
 META_MAGIC = b"RPCDRW01"
 META_VERSION = 2
 META_VERSION_SESSIONS = 3
+META_VERSION_XA = 4
+META_XA_BIT = 1 << 31
 MAX_SESSIONS = 99
 META_STRUCT = struct.Struct("<8sHHIIII16sI")
 assert META_STRUCT.size == 48
@@ -46,12 +48,17 @@ class Meta:
     track_start: int = 0
     flags: int = FLAG_BLANK
     session_starts: tuple[int, ...] = ()
+    track_modes: tuple[int, ...] = ()  # 1 = Mode 1, 2 = XA Form 1
 
     def __post_init__(self) -> None:
         if self.session_starts:
             self.track_start = self.session_starts[-1]
         elif not self.blank and (self.data_lba or self.session_open or self.formatted):
             self.session_starts = (self.track_start,)
+        if not self.track_modes:
+            self.track_modes = (1,) * len(self.session_starts)
+        if len(self.track_modes) != len(self.session_starts) or any(m not in (1, 2) for m in self.track_modes):
+            raise ValueError("invalid track modes")
 
     @property
     def session_count(self) -> int:
@@ -77,9 +84,9 @@ class Meta:
     def formatted(self) -> bool:
         return bool(self.flags & FLAG_FORMATTED)
 
-    def _validate_sessions(self) -> None:
+    def _validate_sessions(self, min_count: int) -> None:
         starts = self.session_starts
-        if not 2 <= len(starts) <= MAX_SESSIONS or self.blank or self.formatted:
+        if not min_count <= len(starts) <= MAX_SESSIONS or self.blank or self.formatted:
             raise ValueError("invalid multisession disc state")
         if self.complete and self.session_open:
             raise ValueError("finalized disc contains an open session")
@@ -96,11 +103,14 @@ class Meta:
         version = META_VERSION
         count = 0
         table = b""
-        if self.session_count > 1:
-            self._validate_sessions()
-            version = META_VERSION_SESSIONS
+        has_xa = 2 in self.track_modes
+        if self.session_count > 1 or has_xa:
+            self._validate_sessions(1 if has_xa else 2)
+            version = META_VERSION_XA if has_xa else META_VERSION_SESSIONS
             count = self.session_count
-            table = struct.pack(f"<{count}I", *self.session_starts)
+            entries = [start | (META_XA_BIT if mode == 2 else 0)
+                       for start, mode in zip(self.session_starts, self.track_modes)]
+            table = struct.pack(f"<{count}I", *entries)
         head = META_STRUCT.pack(
             META_MAGIC, version, self.flags, self.capacity_lba, self.data_lba,
             self.nwa, self.track_start, struct.pack("<4I", count, 0, 0, 0), 0,
@@ -115,21 +125,26 @@ class Meta:
         magic, version, flags, cap, data, nwa, start, reserved, _ = META_STRUCT.unpack_from(raw)
         if magic != META_MAGIC:
             raise ValueError("bad metadata magic")
-        if version not in (1, META_VERSION, META_VERSION_SESSIONS):
+        if version not in (1, META_VERSION, META_VERSION_SESSIONS, META_VERSION_XA):
             raise ValueError(f"unsupported metadata version {version}")
         if zlib.crc32(raw[:-4]) != struct.unpack_from("<I", raw, len(raw) - 4)[0]:
             raise ValueError("metadata CRC mismatch")
         if not 0 < cap <= 4_000_000:
             raise ValueError("invalid capacity")
-        if version == META_VERSION_SESSIONS:
+        if version in (META_VERSION_SESSIONS, META_VERSION_XA):
+            min_count = 1 if version == META_VERSION_XA else 2
             count = struct.unpack_from("<I", reserved)[0]
-            if not 2 <= count <= MAX_SESSIONS or len(raw) != META_STRUCT.size + 4 * count:
+            if not min_count <= count <= MAX_SESSIONS or len(raw) != META_STRUCT.size + 4 * count:
                 raise ValueError("invalid session table length")
             starts = struct.unpack_from(f"<{count}I", raw, META_STRUCT.size - 4)
+            modes = (1,) * count
+            if version == META_VERSION_XA:
+                modes = tuple(2 if entry & META_XA_BIT else 1 for entry in starts)
+                starts = tuple(entry & ~META_XA_BIT for entry in starts)
             if starts[-1] != start:
                 raise ValueError("last track start disagrees with session table")
-            meta = cls(cap, data, nwa, start, flags, starts)
-            meta._validate_sessions()
+            meta = cls(cap, data, nwa, start, flags, starts, modes)
+            meta._validate_sessions(min_count)
             return meta
         if len(raw) != META_STRUCT.size:
             raise ValueError("invalid legacy metadata length")
@@ -279,7 +294,8 @@ def print_info(image: Path) -> None:
         print(f"sessions       : {meta.session_count}")
         ends = (*meta.session_starts[1:], meta.data_lba)
         for number, (start, end) in enumerate(zip(meta.session_starts, ends), 1):
-            print(f"session {number:<7}: start {start}, end {end} (exclusive)")
+            layout = "XA Form 1, format 20h" if meta.track_modes[number - 1] == 2 else "Mode 1, format 00h"
+            print(f"session {number:<7}: start {start}, end {end} (exclusive), {layout}")
     else:
         print("meta state     : missing (firmware will infer from content)")
     if fs_blocks is not None:

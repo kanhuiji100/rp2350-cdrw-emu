@@ -33,6 +33,7 @@ bool scsi_read_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t *lba, uint32_t *
 bool scsi_write_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t data_len,
                        uint32_t *lba, uint32_t *blocks, uint32_t *source_block_size,
                        bool *discard);
+bool scsi_write_data(uint32_t lba, const void *data, uint32_t blocks, uint32_t source_size);
 
 typedef struct {
     uint32_t lba;

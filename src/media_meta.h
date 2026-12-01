@@ -14,6 +14,10 @@
 #define CDRW_META_MAGIC "RPCDRW01"
 #define CDRW_META_VERSION 2u         /* 0 or 1 track, including fixed-packet discs */
 #define CDRW_META_VERSION_SESSIONS 3u
+/* V4 uses the v3 table for 1..99 sequential tracks. Bit 31 of each start
+ * identifies XA Form 1 / session format 20h. Clear denotes Mode 1 / 00h. */
+#define CDRW_META_VERSION_XA 4u
+#define CDRW_META_XA_BIT UINT32_C(0x80000000)
 #define CDRW_META_SIZE 48u
 
 /* V3 uses the same 44-byte prefix. reserved[0] holds the track count (2..99).

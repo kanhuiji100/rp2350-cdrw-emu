@@ -16,6 +16,14 @@ typedef enum {
     MEDIA_KIND_CDRW,
 } media_kind_t;
 
+typedef enum {
+    MEDIA_MODE_AUTO, /* infer from a data frame, default cooked sectors to Mode 1 */
+    MEDIA_MODE1,
+    MEDIA_XA_FORM1,
+} media_sector_mode_t;
+
+typedef enum { MEDIA_WRITE_OK, MEDIA_WRITE_BAD_FORMAT, MEDIA_WRITE_ERROR } media_write_result_t;
+
 typedef struct {
     bool present;
     bool writable;          /* drive can write this medium */
@@ -33,6 +41,7 @@ typedef struct {
     uint32_t track_start;   /* start of the last created track */
     uint8_t session_count;  /* includes the last track while reserved/open */
     uint32_t session_starts[MEDIA_MAX_SESSIONS]; /* indexed by session number - 1 */
+    bool session_xa[MEDIA_MAX_SESSIONS]; /* XA Form 1/20h or Mode 1/00h */
     uint32_t generation;
     uint32_t write_count;
     uint32_t read_count;
@@ -57,12 +66,8 @@ bool media_new_blank(char *out_path, size_t out_path_size);
 /* Data path used by SCSI READ/WRITE. */
 bool media_can_write(uint32_t lba, uint32_t blocks);
 bool media_read_blocks(uint32_t lba, void *dst, uint32_t blocks);
-bool media_write_blocks(uint32_t lba, const void *src, uint32_t blocks);
-
-/* Write blocks whose source sectors may be raw 2352/2336/2056 byte CD
- * sectors.  Only the 2048-byte user data portion is persisted. */
-bool media_write_raw_blocks(uint32_t lba, const void *src, uint32_t blocks,
-                            uint32_t source_block_size);
+media_write_result_t media_write_sectors(uint32_t lba, const void *src, uint32_t blocks,
+                                        uint32_t source_size, media_sector_mode_t mode);
 
 bool media_blank(void);
 bool media_format(void);
@@ -79,7 +84,7 @@ bool media_start_operation(media_operation_t op, uint32_t blocks);
 /* Advance one storage step. A failed operation can be retried or ejected. */
 void media_step_operation(void);
 bool media_close_session(bool finalize);
-bool media_reserve_track(uint32_t lba, uint32_t blocks);
+bool media_reserve_track(uint32_t lba, uint32_t blocks, bool xa);
 bool media_sync(void);
 bool media_save_meta(void);
 

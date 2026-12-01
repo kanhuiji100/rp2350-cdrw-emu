@@ -115,17 +115,22 @@ static void write_legacy_sidecar(cdrw_meta_t meta)
     assert(f_close(&file) == FR_OK);
 }
 
-static bool write_blocks(uint32_t start, const uint8_t *data, uint16_t count)
+static bool write_sectors(uint32_t start, const uint8_t *data, uint16_t count, uint32_t size)
 {
     uint8_t write[SCSI_CDB_MAX] = {0x2A}; /* WRITE(10) */
     util_put_be32(write + 2, start);
     util_put_be16(write + 7, count);
     uint32_t lba, blocks, sector_size;
     bool discard;
-    if (!scsi_write_params(write, count * SECTOR, &lba, &blocks, &sector_size, &discard))
+    if (!scsi_write_params(write, count * size, &lba, &blocks, &sector_size, &discard))
         return false;
-    assert(!discard && lba == start && blocks == count && sector_size == SECTOR);
-    return media_write_raw_blocks(lba, data, blocks, sector_size);
+    assert(!discard && lba == start && blocks == count && sector_size == size);
+    return scsi_write_data(lba, data, blocks, sector_size);
+}
+
+static bool write_blocks(uint32_t start, const uint8_t *data, uint16_t count)
+{
+    return write_sectors(start, data, count, SECTOR);
 }
 
 static void read_blocks(uint32_t start, uint8_t *data, uint16_t count)
@@ -163,7 +168,7 @@ static void test_packet_media(void)
     /* Quick format clears only the edges. Seed old interior data immediately
        after the packet we will write, to exercise reads across data_lba. */
     memset(packet, 0xDE, sizeof(packet));
-    assert(media_write_blocks(1024 + PACKET, packet, PACKET));
+    assert(write_blocks(1024 + PACKET, packet, PACKET));
     assert(scsi_in_command(blank, NULL, 0) == 0);
     check_blank();
     assert(scsi_in_command(tur, NULL, 0) == 0); /* non-IMMED blank already finished */
@@ -416,7 +421,7 @@ static void test_mastered(FILE *first, FILE *second, const char *old_file, const
 
     memset(packet, 0xAD, sizeof(packet));
     assert(!write_blocks(0, packet, 1));
-    assert(!media_write_blocks(first_end - 1, packet, 2)); /* straddles the closed boundary */
+    assert(!write_blocks(first_end - 1, packet, 2)); /* straddles the closed boundary */
     if (old_file) {
         uint8_t reserve[SCSI_CDB_MAX] = {0x53}; /* reserve the second ISO track at the NWA */
         assert(fseek(second, 0, SEEK_END) == 0);
@@ -471,6 +476,196 @@ static void test_mastered(FILE *first, FILE *second, const char *old_file, const
     puts("media: Mastered append, reload, TOC, finalize and format reset passed");
 }
 
+static int32_t select_write_page(uint8_t type, uint8_t track, uint8_t block, uint8_t format)
+{
+    const uint8_t cdb[SCSI_CDB_MAX] = {0x55, 0x10, [8] = 60};
+    uint8_t page[60] = {[8] = 5, 50, type, track, block, [16] = format, [21] = 32, [23] = 150};
+    return scsi_out_command(cdb, page, sizeof(page));
+}
+
+static bool read_cd(uint32_t start, uint8_t count, uint8_t expected)
+{
+    uint8_t cdb[SCSI_CDB_MAX] = {0xBE, expected << 2, [8] = count, 0x10};
+    uint32_t lba, blocks;
+    util_put_be32(cdb + 2, start);
+    return scsi_read_params(cdb, &lba, &blocks);
+}
+
+static void check_track_mode(uint8_t track, uint32_t start, bool xa)
+{
+    uint8_t header[SCSI_CDB_MAX] = {0x44, [8] = 8};
+    util_put_be32(header + 2, start);
+    uint8_t info[64];
+    track_info(track, info);
+    assert((info[6] & 15) == (xa ? 2 : 1));
+    assert(scsi_in_command(header, info, sizeof(info)) == 8);
+    assert(info[0] == (xa ? 2 : 1) && util_be32(info + 4) == start);
+    assert(read_cd(start, 1, xa ? 4 : 2) && !read_cd(start, 1, xa ? 2 : 4));
+    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x64);
+    uint8_t toc[SCSI_CDB_MAX] = {0x43, 0, 2, [6] = track, [8] = sizeof(info)};
+    assert(scsi_in_command(toc, info, sizeof(info)) >= 48);
+    assert(info[4] == track && info[7] == 0xA0 && info[13] == (xa ? 0x20 : 0));
+    assert(info[18] == 0xA1 && info[24] == 0);
+}
+
+static void test_xa_sessions(void)
+{
+    const uint8_t close[SCSI_CDB_MAX] = {0x5B, 0, 2};
+    const uint8_t reserve[SCSI_CDB_MAX] = {0x53, [8] = 1};
+    assert(storage_init() && media_init());
+    scsi_init();
+    assert(media_create_blank("/discs/XA.CDR", 128));
+    FATFS *fs;
+    DWORD free_clusters;
+    assert(f_getfree("", &free_clusters, &fs) == FR_OK);
+    uint8_t fat[SECTOR];
+    assert(disk_read(0, fat, fs->volbase, sizeof(fat) / 512) == RES_OK);
+    assert(fat[510] == 0x55 && fat[511] == 0xAA);
+
+    /* One XA track alone must already use v4. Switch back to Mode 1 while
+     * it is still open, then close and reload with default drive settings. */
+    assert(select_write_page(0x41, 0xC4, 10, 0x20) == 0);
+    assert(scsi_in_command(reserve, NULL, 0) == 0 && media_reload());
+    assert(write_blocks(0, fat, 1));
+    assert(select_write_page(0x41, 0xC4, 8, 0) == 0);
+    assert(!write_blocks(1, fat, 1) && media_get()->nwa == 1);
+    assert(scsi_in_command(close, NULL, 0) == 0 && media_eject() && media_reload());
+    scsi_init();
+    check_track_mode(1, 0, true);
+    read_blocks(0, actual, 1);
+    assert(!memcmp(actual, fat, SECTOR));
+    assert(media_blank());
+
+    /* Reproduce the Windows append sequence, then fill the entire sidecar. */
+    for (unsigned i = 0; i < MEDIA_MAX_SESSIONS; ++i) {
+        bool xa = i % 2 != 0;
+        assert(select_write_page(0x41, 0xC4, xa ? 10 : 8, xa ? 0x20 : 0) == 0);
+        if (i == 1) assert(scsi_in_command(reserve, NULL, 0) == 0);
+        assert(write_blocks(i, xa ? fat : zeros, 1));
+        assert(scsi_in_command(close, NULL, 0) == 0);
+    }
+    assert(!write_blocks(99, fat, 1) && media_reload());
+    scsi_init();
+    for (unsigned i = 0; i < MEDIA_MAX_SESSIONS; ++i) {
+        bool xa = i % 2 != 0;
+        check_track_mode(i + 1, i, xa);
+        read_blocks(i, actual, 1);
+        assert(!memcmp(actual, xa ? fat : zeros, SECTOR));
+    }
+    assert(read_cd(0, 2, 0) && !read_cd(0, 2, 2) && !read_cd(1, 2, 4));
+    media_shutdown();
+    storage_deinit();
+    puts("media: single XA and 99 alternating tracks retain FAT payload, header and TOC after reload");
+}
+
+static void test_legacy_modes(void)
+{
+    const char *path = "/discs/LEGACY.CDR";
+    assert(storage_init() && media_init() && media_create_blank(path, 128));
+    scsi_init();
+    assert(select_write_page(0x41, 0xC4, 10, 0x20) == 0);
+    assert(write_blocks(0, packet, 2) && media_eject());
+    for (unsigned version = 1; version <= 3; ++version) {
+        cdrw_meta_t meta = {0};
+        memcpy(meta.magic, CDRW_META_MAGIC, 8);
+        meta.version = version;
+        meta.flags = CDRW_META_FLAG_COMPLETE;
+        meta.capacity_lba = 128;
+        meta.data_lba = meta.nwa = 2;
+        meta.track_start = version == 3 ? 1 : 0;
+        meta.reserved[0] = version == 3 ? 2 : 0;
+        uint32_t entries[2] = {0, 1};
+        uint8_t raw[sizeof(meta) + sizeof(entries)];
+        size_t len = offsetof(cdrw_meta_t, crc);
+        memcpy(raw, &meta, len);
+        if (version == 3) {
+            memcpy(raw + len, entries, sizeof(entries));
+            len += sizeof(entries);
+        }
+        uint32_t crc = util_crc32(raw, len);
+        memcpy(raw + len, &crc, sizeof(crc));
+        FIL f;
+        UINT bw;
+        assert(f_open(&f, "/discs/LEGACY.CDR.meta", FA_CREATE_ALWAYS | FA_WRITE) == FR_OK);
+        assert(f_write(&f, raw, len + 4, &bw) == FR_OK && bw == len + 4 && f_close(&f) == FR_OK);
+        assert(media_reload()); /* selected XA page and existing user bytes cannot identify an old XA track */
+        check_track_mode(1, 0, false);
+        if (version == 3) check_track_mode(2, 1, false);
+        assert(media_eject());
+    }
+    media_shutdown();
+    storage_deinit();
+}
+
+static void test_raw_frames(void)
+{
+    const uint8_t close[SCSI_CDB_MAX] = {0x5B, 0, 2};
+    const uint16_t sizes[] = {2352, 2368, 2448, 2056, 2332, 2336};
+    assert(storage_init() && media_init());
+    assert(media_create_blank("/discs/RAW.CDR", 128));
+    uint32_t lba = 0;
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
+        uint32_t size = sizes[i];
+        bool full = size >= 2352;
+        for (unsigned mode = full ? 1 : 2; mode <= 2; ++mode) {
+            bool xa = mode == 2;
+            scsi_init(); /* import a self-describing frame without a selected write page */
+            memset(packet, 0, size);
+            uint8_t *body = packet;
+            if (full) {
+                memset(packet + 1, 0xFF, 10);
+                packet[15] = mode;
+                body += 16;
+            }
+            if (xa) {
+                const uint8_t sub[] = {1, 2, 8, 0, 1, 2, 8, 0};
+                memcpy(body, sub, sizeof(sub));
+                body += 8;
+            }
+            for (size_t k = 0; k < SECTOR; ++k) body[k] = (uint8_t)(k + mode + i);
+            memcpy(packet + size, packet, size);
+            if (full) {
+                assert(select_write_page(0x41, 0xC4, xa ? 8 : 10, xa ? 0 : 0x20) == 0);
+                assert(!write_sectors(lba, packet, 1, size)); /* good frame, wrong selected track type */
+                scsi_init();
+                packet[size + 1] = 0; /* second block has no sync */
+                assert(!write_sectors(lba, packet, 2, size));
+                packet[size + 1] = 0xFF;
+                packet[size + 15] = 0x22; /* invalid header mode, not an XA flag */
+                assert(!write_sectors(lba, packet, 2, size));
+            }
+            if (xa) {
+                memcpy(packet + size, packet, size);
+                uint8_t *sub = packet + size + (full ? 16 : 0);
+                sub[6] ^= 1;
+                assert(!write_sectors(lba, packet, 2, size));
+                sub[2] = sub[6] = 0x28; /* genuine Form 2 submode */
+                assert(!write_sectors(lba, packet, 2, size));
+            }
+            assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x64);
+            assert(!media_get()->session_open && media_get()->nwa == lba);
+            if (size == 2056) {
+                assert(select_write_page(0x41, 0xC4, 11, 0x20) == 0);
+                assert(!write_sectors(lba, packet, 1, 2048));
+            }
+            assert(write_sectors(lba, packet, 1, size));
+            assert(scsi_in_command(close, NULL, 0) == 0 && media_reload());
+            check_track_mode(lba + 1, lba, xa);
+            read_blocks(lba, actual, 1);
+            assert(!memcmp(actual, body, SECTOR));
+            ++lba;
+        }
+    }
+    assert(!write_sectors(lba, packet, 1, 2324));
+    assert(media_format());
+    assert(select_write_page(0x41, 0xC4, 10, 0x20) == 0);
+    assert(!write_blocks(0, packet, 1) && media_get()->data_lba == 0);
+    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x64);
+    media_shutdown();
+    storage_deinit();
+    puts("media: validated Mode 1 and XA frame imports, offsets and malformed second-sector failures passed");
+}
+
 static FILE *pattern_session(unsigned blocks, uint8_t seed)
 {
     FILE *source = tmpfile();
@@ -489,6 +684,9 @@ static void test_pattern_sessions(void)
     test_mastered(first, second, NULL, NULL);
     fclose(first);
     fclose(second);
+    test_xa_sessions();
+    test_raw_frames();
+    test_legacy_modes();
 }
 
 int main(int argc, char **argv)

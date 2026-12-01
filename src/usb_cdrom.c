@@ -364,10 +364,9 @@ static void handle_write_data(uint32_t xferred)
         if (s_usb.stage == STAGE_ERROR) return;
     }
 
-    if (!media_write_raw_blocks(lba, buf, blocks, s_usb.wr_src_size)) {
+    if (!scsi_write_data(lba, buf, blocks, s_usb.wr_src_size)) {
         LOGF("WRITE failed lba=%lu blocks=%lu", (unsigned long)lba,
              (unsigned long)blocks);
-        scsi_set_sense(0x03, 0x0C, 0x00); /* MEDIUM ERROR / WRITE ERROR */
         if (s_usb.out_received < s_usb.total) {
             /* The next OUT is already armed. Drain it and any remainder. */
             s_usb.failure_pending = true;

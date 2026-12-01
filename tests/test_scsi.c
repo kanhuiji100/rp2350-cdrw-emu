@@ -21,8 +21,11 @@ bool media_create_blank(const char *p, uint32_t s) { (void)p; (void)s; return tr
 bool media_new_blank(char *p, size_t n) { (void)p; (void)n; return true; }
 bool media_can_write(uint32_t l, uint32_t b) { (void)l; (void)b; return g_media.writable; }
 bool media_read_blocks(uint32_t l, void *d, uint32_t b) { (void)l; (void)d; (void)b; return true; }
-bool media_write_blocks(uint32_t l, const void *s, uint32_t b) { (void)l; (void)s; (void)b; return true; }
-bool media_write_raw_blocks(uint32_t l, const void *s, uint32_t b, uint32_t z) { (void)l; (void)s; (void)b; (void)z; return true; }
+media_write_result_t media_write_sectors(uint32_t lba, const void *src, uint32_t blocks,
+                                        uint32_t size, media_sector_mode_t mode)
+{
+    return MEDIA_WRITE_OK;
+}
 bool media_blank(void) { return true; }
 bool media_format(void) { return true; }
 bool media_start_operation(media_operation_t op, uint32_t blocks)
@@ -40,7 +43,7 @@ void media_step_operation(void)
     g_operation = MEDIA_IDLE;
 }
 bool media_close_session(bool f) { g_finalize = f; return true; }
-bool media_reserve_track(uint32_t l, uint32_t b) { (void)l; (void)b; return true; }
+bool media_reserve_track(uint32_t l, uint32_t b, bool xa) { (void)l; (void)b; (void)xa; return true; }
 bool media_sync(void) { return true; }
 bool media_save_meta(void) { return true; }
 uint32_t media_default_capacity_lba(void) { return 358400; }
@@ -587,6 +590,64 @@ static void test_write_page_roundtrip(void)
     assert(scsi_in_command(sense, buf, sizeof(buf)) == 60 && buf[10] == 0x40);
 }
 
+static void test_recording_formats(void)
+{
+    reset_media();
+    uint8_t config[16] = {0x46, 2, 0, 0x21, [8] = 20};
+    uint8_t buf[60];
+    assert(scsi_in_command(config, buf, sizeof(buf)) == 20 && util_be16(buf + 12) == 0x0D00);
+    config[3] = 0x2D;
+    assert(scsi_in_command(config, buf, sizeof(buf)) == 16 && util_be16(buf + 14) == 0x0D00);
+    uint8_t sense[16] = {0x5A, 0, 5, [8] = 60};
+    uint8_t select[16] = {0x55, 0x10, [8] = 60};
+    uint8_t page[60] = {[8] = 5, 50, 0x41, 0xC4, 10, [16] = 0x20};
+    assert(scsi_out_command(select, page, sizeof(page)) == 0);
+    for (unsigned block = 0; block <= 3; ++block) {
+        page[10] = 0x43; page[11] = 5; page[12] = block; page[16] = 0;
+        assert(scsi_out_command(select, page, sizeof(page)) < 0);
+        assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x26);
+        page[10] = 0x41;
+        assert(scsi_out_command(select, page, sizeof(page)) < 0);
+    }
+    const uint8_t invalid[][4] = {
+        {1, 0, 8, 0}, {1, 4, 9, 0x20}, {1, 4, 12, 0x20}, {1, 4, 13, 0x20},
+        {1, 4, 8, 0x20}, {1, 4, 10, 0}, {1, 4, 10, 0x10}, {3, 4, 10, 0x20},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        memcpy(page + 10, invalid[i], 3);
+        page[16] = invalid[i][3];
+        assert(scsi_out_command(select, page, sizeof(page)) < 0 && scsi_get_sense()->asc == 0x26);
+    }
+    assert(scsi_in_command(sense, buf, sizeof(buf)) == 60);
+    assert(buf[10] == 0x41 && buf[11] == 0xC4 && buf[12] == 10 && buf[16] == 0x20);
+    memcpy(page, buf, sizeof(page));
+    memset(page, 0, 8);
+    page[58] = 0x20; /* Form 2 submode contradicts a cooked Form 1 page */
+    assert(scsi_out_command(select, page, sizeof(page)) < 0);
+
+    /* cdrecord supplies the actual track format in a cue sheet for SAO. */
+    memset(page + 10, 0, 50);
+    page[10] = 2;
+    assert(scsi_out_command(select, page, sizeof(page)) == 0);
+    uint8_t write[16] = {0x2A, [8] = 1};
+    uint32_t lba, blocks, size;
+    bool discard;
+    assert(!scsi_write_params(write, 2048, &lba, &blocks, &size, &discard));
+    uint8_t cue_cmd[16] = {0x5D, [8] = 24};
+    uint8_t cue[] = {0x41, 0, 0, 0x14, 0, 0, 0, 0,
+                     0x41, 1, 1, 0x10, 0, 0, 2, 0,
+                     0x41, 0xAA, 1, 0x14, 0, 0, 5, 0};
+    cue[8] = 0x01;
+    assert(scsi_out_command(cue_cmd, cue, sizeof(cue)) < 0);
+    cue[8] = 0x41;
+    assert(scsi_out_command(cue_cmd, cue, sizeof(cue)) == 0);
+    assert(scsi_write_params(write, 2048, &lba, &blocks, &size, &discard));
+    assert(!scsi_write_params(write, 2352, &lba, &blocks, &size, &discard));
+    page[11] = 4; page[12] = 8; /* explicit Mode 1 SAO */
+    assert(scsi_out_command(select, page, sizeof(page)) == 0);
+    assert(scsi_write_params(write, 2048, &lba, &blocks, &size, &discard));
+}
+
 static void test_format_to_packet_write(void)
 {
     reset_media();
@@ -757,6 +818,7 @@ int main(void)
     test_format_capacity();
     test_config_requests();
     test_write_page_roundtrip();
+    test_recording_formats();
     test_format_to_packet_write();
     test_appendable_disc_queries();
     test_selected_multisession_close();

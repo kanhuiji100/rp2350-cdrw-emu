@@ -59,6 +59,7 @@
 #define ASC_INVALID_COMMAND 0x20
 #define ASC_LBA_OUT_OF_RANGE 0x21
 #define ASC_INVALID_FIELD 0x24
+#define ASC_ILLEGAL_TRACK_MODE 0x64
 #define ASC_WRITE_PROTECTED 0x27
 #define ASC_MEDIUM_CHANGED 0x28
 #define ASC_MEDIUM_NOT_PRESENT 0x3A
@@ -84,13 +85,20 @@
 #define CD_SPEED_KBPS 704u /* Single 4x CLV setting, in MMC kB/s. */
 #define ATIP_SPECIAL_INFO_1 0xC1 /* Standard-speed CD-RW, 2x OPC reference. */
 
+/* MMC data block types for the three supported host data layouts. */
+#define DB_MODE1 0x08u
+#define DB_XA_FORM1 0x0Au
+#define DB_XA_SUBHEADER 0x0Bu
+#define DATA_BLOCK_TYPES ((1u << DB_MODE1) | (1u << DB_XA_FORM1) | (1u << DB_XA_SUBHEADER))
+
 /* MMC page 05h. Packet size and audio pause are big-endian. */
 static const uint8_t default_write_page[52] = {
     0x05, 0x32, 0x40, 0x05, 0x08, [13] = 32, [15] = 150,
 };
 static const uint8_t write_page_mask[52] = {
-    0x05, 0x32, 0x6F, 0xFF, 0x0F, 0xFF, [8] = 0xFF,
+    0x05, 0x32, 0x63, 0xF7, 0x0B, 0xFF, [8] = 0x20,
     [10] = 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    [48] = 0xFF, 0xFF, 0xFF, 0xFF,
 };
 
 typedef struct {
@@ -104,6 +112,7 @@ typedef struct {
     bool features_changed;
     bool write_page_selected;
     uint8_t event_code;
+    uint16_t cue_sector_size; /* program data form for SAO */
     uint8_t write_page[sizeof(default_write_page)];
     char serial[24];
 } scsi_state_t;
@@ -232,6 +241,7 @@ void scsi_notify_media_change(bool inserted)
     s_scsi.busy_reported = false;
     s_scsi.features_changed = false;
     s_scsi.write_page_selected = false;
+    s_scsi.cue_sector_size = 0;
     memcpy(s_scsi.write_page, default_write_page, sizeof(default_write_page));
     set_ua(SENSE_UNIT_ATTENTION, ASC_MEDIUM_CHANGED, 0);
     scsi_notify_media_event(inserted ? 2 : 3);
@@ -264,6 +274,14 @@ static uint32_t rd10_blocks(const uint8_t *cdb)
     return util_be16(cdb + 7);
 }
 
+/* One data track per session. Unrecorded areas have no sector header. */
+static unsigned track_at_lba(const media_status_t *m, uint32_t lba)
+{
+    unsigned track = m->session_count;
+    while (track && lba < m->session_starts[track - 1]) track--;
+    return track;
+}
+
 bool scsi_read_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t *lba, uint32_t *blocks)
 {
     if (!begin_command(cdb[0])) {
@@ -280,14 +298,14 @@ bool scsi_read_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t *lba, uint32_t *
     const media_status_t *m = media_get();
     uint32_t l = rd10_lba(cdb);
     uint32_t n;
+    uint8_t expected = 0;
     if (cdb[0] == OP_READ_CD) {
         /* Support the common cooked-user-data form.  Main-channel selection
            bits for sync/header/ECC/subchannel are rejected rather than
            returning fabricated raw sectors. */
-        uint8_t expected = (cdb[1] >> 2) & 0x07;
+        expected = (cdb[1] >> 2) & 0x07;
         uint8_t select = cdb[9];
-        if ((expected != 0 && expected != 2 && expected != 4) ||
-            (select & 0xF8) != 0x10 /* only User Data bit set */ ||
+        if (expected > 5 || select != 0x10 /* user data only, including no C2 error pointers */ ||
             (cdb[10] & 0x07) != 0) {
             fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
             return false;
@@ -311,6 +329,10 @@ bool scsi_read_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t *lba, uint32_t *
        0x37FFFEBE).  Real drives accept these probes.  Return a zero-filled
        cooked sector so IMAPI can finish its post-format verification. */
     if (l >= m->capacity_lba) {
+        if (expected) {
+            fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+            return false;
+        }
         LOGF("READ lead-in/out lba=%lu blocks=%lu -> zero",
              (unsigned long)l, (unsigned long)n);
         *lba = l;
@@ -321,9 +343,51 @@ bool scsi_read_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t *lba, uint32_t *
         fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
         return false;
     }
+    if (expected) {
+        uint32_t end = l + n;
+        unsigned track = track_at_lba(m, l);
+        if (!track || (!m->formatted && end > m->data_lba)) {
+            fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
+            return false;
+        }
+        for (; track <= m->session_count && m->session_starts[track - 1] < end; ++track) {
+            if (expected != (m->session_xa[track - 1] ? 4 : 2)) {
+                fail(SENSE_ILLEGAL_REQUEST, ASC_ILLEGAL_TRACK_MODE, 0);
+                return false;
+            }
+        }
+    }
     *lba = l;
     *blocks = n;
     return true;
+}
+
+static media_sector_mode_t selected_mode(void)
+{
+    if (!s_scsi.write_page_selected) return MEDIA_MODE_AUTO;
+    return s_scsi.write_page[8] == 0x20 ? MEDIA_XA_FORM1 : MEDIA_MODE1;
+}
+
+/* MODE SELECT negotiates cooked blocks. Existing burners may also supply
+ * an intact data frame, whose header and XA subheader are checked on receipt. */
+static bool write_size_supported(uint32_t size)
+{
+    uint8_t type = s_scsi.write_page[4];
+    if (s_scsi.cue_sector_size) return size == s_scsi.cue_sector_size;
+    if (type == 0 || (s_scsi.write_page[3] & 0x0F) == 0) return false; /* SAO needs its cue */
+    if (type == DB_XA_SUBHEADER) return size == 2056;
+    if (size == 2048 || size == 2352 || size == 2368 || size == 2448) return true;
+    if (size == 2056) return !s_scsi.write_page_selected;
+    return (size == 2336 || size == 2332) && selected_mode() != MEDIA_MODE1;
+}
+
+bool scsi_write_data(uint32_t lba, const void *data, uint32_t blocks, uint32_t source_size)
+{
+    media_write_result_t result = media_write_sectors(lba, data, blocks, source_size, selected_mode());
+    if (result == MEDIA_WRITE_OK) return true;
+    if (result == MEDIA_WRITE_BAD_FORMAT) fail(SENSE_ILLEGAL_REQUEST, ASC_ILLEGAL_TRACK_MODE, 0);
+    else fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
+    return false;
 }
 
 bool scsi_write_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t data_len,
@@ -369,17 +433,7 @@ bool scsi_write_params(const uint8_t cdb[SCSI_CDB_MAX], uint32_t data_len,
     }
     uint32_t block_size = data_len / n;
     s_write_debug.source_block_size = block_size;
-    switch (block_size) {
-    case 2048:
-    case 2056:
-    case 2324:
-    case 2332:
-    case 2336:
-    case 2352:
-    case 2368:
-    case 2448:
-        break;
-    default:
+    if (!write_size_supported(block_size)) {
         fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
         return false;
     }
@@ -465,7 +519,7 @@ static void put_mode_page(uint8_t *buf, uint32_t *len, uint8_t page, uint8_t pc)
         memset(p + 2, 0, p[1]);
         p[2] = 0x07; /* CD-R read, CD-RW read, Method 2 */
         p[3] = (m->present && m->writable && !m->write_protected) ? 0x02 : 0x00;
-        p[4] = 0x40; /* reads multisession CDs */
+        p[4] = 0x50; /* multisession and Mode 2 Form 1 reads */
         p[6] = 0x29; /* tray, eject, lock */
         util_put_be16(p + 8, CD_SPEED_KBPS);  /* legacy maximum read speed */
         util_put_be16(p + 12, 2);             /* 2 KiB buffer */
@@ -610,7 +664,7 @@ static void feature_begin(uint8_t *buf, uint32_t *len, uint16_t code,
     *len += 4 + add_len;
 }
 
-/* Each sequential Mastered session contains one Mode-1 data track. The
+/* Each sequential Mastered session contains one data track. The
    invisible track in the next empty session is reported before it is written. */
 static bool has_next_track(const media_status_t *m)
 {
@@ -682,7 +736,7 @@ static int32_t get_configuration(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
     if (WANT(FEATURE_INCREMENTAL_WRITE, sequential)) {
         feature_begin(body, &len, FEATURE_INCREMENTAL_WRITE, 1, false, sequential, 8);
         uint8_t *p = body + len - 8;
-        util_put_be16(p, 0x0100); /* data block type 8 (2048-byte) */
+        util_put_be16(p, DATA_BLOCK_TYPES);
         p[2] = 0x01;              /* BUF */
         p[3] = 1;                 /* one link size */
         p[4] = 7;
@@ -697,7 +751,7 @@ static int32_t get_configuration(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
         feature_begin(body, &len, FEATURE_TRACK_AT_ONCE, 2, false, sequential, 4);
         uint8_t *p = body + len - 4;
         p[0] = 0x42; /* BUF + CD-RW */
-        util_put_be16(p + 2, 0x0100);
+        util_put_be16(p + 2, DATA_BLOCK_TYPES);
     }
     if (WANT(FEATURE_CD_MASTERING, sequential)) {
         feature_begin(body, &len, FEATURE_CD_MASTERING, 0, false, sequential, 4);
@@ -741,7 +795,7 @@ static int32_t read_disc_information(uint8_t *buf)
     buf[5] = last;
     buf[6] = last;
     buf[7] = m->complete ? 0x80 : 0x00;
-    buf[8] = really_blank ? 0xFF : 0x00;
+    buf[8] = really_blank ? 0xFF : (m->session_xa[0] ? 0x20 : 0x00);
     if (m->complete) {
         util_put_be32(buf + 12, 0x00029900);
         util_put_be32(buf + 16, 0xFFFFFFFFu);
@@ -780,8 +834,7 @@ static int32_t read_track_information(const uint8_t *cdb, uint8_t *buf)
         if (next && number >= m->nwa) {
             track = last;
         } else {
-            track = m->session_count;
-            while (track > 1 && number < m->session_starts[track - 1]) track--;
+            track = track_at_lba(m, number);
             if (!m->formatted && !m->session_open && number >= m->data_lba)
                 return fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
         }
@@ -818,7 +871,7 @@ static int32_t read_track_information(const uint8_t *cdb, uint8_t *buf)
         bool active = m->session_open && track == m->session_count;
         bool writable = (invisible || active) && m->writable && !m->write_protected;
         buf[5] = invisible ? 5 : 4;
-        buf[6] = invisible ? 0x4F : 1;
+        buf[6] = invisible ? 0x4F : (m->session_xa[track - 1] ? 2 : 1);
         if (!invisible && end > start) {
             buf[7] = 2; /* LRA valid */
             util_put_be32(buf + 28, end - 1);
@@ -874,8 +927,10 @@ static void full_toc_session(toc_reply_t *reply, const media_status_t *m, uint8_
 {
     uint8_t entry[11] = {session, ctrl, 0, 0xA0};
     entry[8] = session; /* one recorded data track in each session */
+    entry[9] = m->session_xa[session - 1] ? 0x20 : 0;
     toc_append(reply, entry, sizeof(entry));
     entry[3] = 0xA1;
+    entry[9] = 0;
     toc_append(reply, entry, sizeof(entry));
     entry[3] = 0xA2;
     util_format_lba_msf(leadout, entry + 8);
@@ -1273,6 +1328,7 @@ static int32_t close_track_session(const uint8_t *cdb)
         bool has_recording = m->session_open && m->data_lba > m->track_start;
         bool finalize = function == 3 || (has_recording && close_selected && multisession < 2);
         if (!media_close_session(finalize)) return fail(SENSE_MEDIUM_ERROR, 0x0C, 0);
+        s_scsi.cue_sector_size = 0;
         if (finalize) s_scsi.features_changed = true;
         return 0;
     }
@@ -1325,13 +1381,16 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
         if (require_media() < 0) return -1;
         uint32_t lba = util_be32(cdb + 2);
         const media_status_t *m = media_get();
-        if (lba >= m->capacity_lba) {
+        unsigned track = track_at_lba(m, lba);
+        if (!track || lba >= (m->formatted ? m->capacity_lba : m->data_lba))
             return fail(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0);
-        }
-        memset(buf, 0, 8);
-        buf[0] = 1;
-        toc_address(buf + 4, (cdb[1] & 2) != 0, lba);
-        return 8;
+        uint8_t header[8] = {m->session_xa[track - 1] ? 2 : 1};
+        toc_address(header + 4, (cdb[1] & 2) != 0, lba);
+        uint32_t n = util_be16(cdb + 7);
+        if (n > sizeof(header)) n = sizeof(header);
+        if (n > cap) n = cap;
+        if (n) memcpy(buf, header, n);
+        return (int32_t)n;
     }
     case OP_GET_CONFIGURATION:
         return get_configuration(cdb, buf, cap);
@@ -1367,7 +1426,7 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
             (uint64_t)m->nwa + reserved > m->capacity_lba) {
             return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
         }
-        if (!media_reserve_track(m->nwa, reserved)) {
+        if (!media_reserve_track(m->nwa, reserved, selected_mode() == MEDIA_XA_FORM1)) {
             return fail(SENSE_MEDIUM_ERROR, 0x0C, 0x00);
         }
         return 0;
@@ -1422,6 +1481,55 @@ int32_t scsi_in_command(const uint8_t cdb[SCSI_CDB_MAX], uint8_t *buf, uint32_t 
     }
 }
 
+static bool valid_write_page(const uint8_t *page)
+{
+    unsigned write_type = page[2] & 0x0F;
+    unsigned track_mode = page[3] & 0x0F;
+    unsigned block_type = page[4] & 0x0F;
+    if (write_type > 2 || (page[2] & 0x10) || (page[3] >> 6) == 2 ||
+        (page[8] != 0 && page[8] != 0x20))
+        return false;
+    /* cdrecord/wodim set track mode and block type to zero for SAO. Their
+     * program track's actual data form is specified by SEND CUE SHEET. */
+    bool sao_placeholder = write_type == 2 && track_mode == 0;
+    if (!sao_placeholder && (track_mode < 4 || track_mode > 7)) return false;
+    if (write_type == 2 && block_type == 0) return true;
+    if (!(DATA_BLOCK_TYPES & (1u << block_type))) return false;
+    return (page[8] == 0x20) == (block_type != DB_MODE1) &&
+           (block_type != DB_XA_FORM1 || !(page[50] & 0x20));
+}
+
+static int32_t send_cue_sheet(const uint8_t *data, uint32_t len)
+{
+    if ((s_scsi.write_page[2] & 0x0F) != 2) return fail(SENSE_ILLEGAL_REQUEST, 0x2C, 0);
+    if (!data || !len || len % 8) return fail(SENSE_ILLEGAL_REQUEST, 0x1A, 0);
+    uint16_t sector_size = 0;
+    uint8_t track = 0;
+    for (uint32_t i = 0; i < len; i += 8) {
+        const uint8_t *entry = data + i;
+        if ((entry[0] & 0x0F) != 1 || entry[1] == 0 || entry[1] == 0xAA) continue;
+        /* The stored layout has one data track per session. Multiple indices
+         * of that track may precede its lead-out. */
+        if (!(entry[0] & 0x40) || (track && track != entry[1]) || entry[1] > 99)
+            return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+        track = entry[1];
+        uint16_t size;
+        switch (entry[3]) {
+        case 0x10: size = 2048; break; /* Mode 1, drive generates EDC/ECC */
+        case 0x11: size = 2352; break; /* Mode 1 complete frame */
+        case 0x20: size = 2336; break; /* XA body, Form 1 validated at WRITE */
+        case 0x21: size = 2352; break;
+        default: return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+        }
+        if ((entry[3] >= 0x20) != (s_scsi.write_page[8] == 0x20) ||
+            (sector_size && size != sector_size)) return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+        sector_size = size;
+    }
+    if (!sector_size) return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+    s_scsi.cue_sector_size = sector_size;
+    return 0;
+}
+
 int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
                          uint32_t len)
 {
@@ -1431,12 +1539,7 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
     if (cdb[0] == 0x04) { /* FORMAT UNIT with parameter list */
         return format_unit(cdb, data, len);
     }
-    if (cdb[0] == 0x5D) { /* SEND CUE SHEET: accepted, data is not needed for TAO/SAO emulation */
-        (void)data;
-        (void)len;
-        LOGF("SCSI: cue sheet accepted (%lu bytes)", (unsigned long)len);
-        return 0;
-    }
+    if (cdb[0] == 0x5D) return send_cue_sheet(data, len);
     if (cdb[0] == OP_SET_STREAMING) return set_streaming(cdb, data, len);
     if (cdb[0] == OP_MODE_SELECT_6 || cdb[0] == OP_MODE_SELECT_10) {
         if (len == 0) return 0;
@@ -1455,17 +1558,18 @@ int32_t scsi_out_command(const uint8_t cdb[SCSI_CDB_MAX], const uint8_t *data,
             if ((page[0] & 0x3F) == 0x05) {
                 if (page[1] + 2u > sizeof(selected))
                     return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
-                if (page[1] >= 2) {
-                    if ((page[3] >> 6) == 2) return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
-                    write_page_selected = true;
-                }
-                for (unsigned i = 2; i < page[1] + 2u; i++) {
-                    selected[i] = (page[i] & write_page_mask[i]) |
-                                  (selected[i] & ~write_page_mask[i]);
-                }
+                /* Validate supplied enum values before applying the changeable
+                 * mask. A short write page retains its omitted fields. */
+                memcpy(selected + 2, page + 2, page[1]);
+                if (!valid_write_page(selected)) return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
+                for (unsigned i = 2; i < page[1] + 2u; i++)
+                    selected[i] = (selected[i] & write_page_mask[i]) |
+                                  (s_scsi.write_page[i] & ~write_page_mask[i]);
+                write_page_selected = true;
             }
             offset += page[1] + 2u;
         }
+        if (memcmp(s_scsi.write_page, selected, sizeof(selected))) s_scsi.cue_sector_size = 0;
         memcpy(s_scsi.write_page, selected, sizeof(selected));
         s_scsi.write_page_selected = write_page_selected;
         return 0;
