@@ -906,6 +906,13 @@ static void full_toc_session(toc_reply_t *reply, const media_status_t *m, uint8_
     }
 }
 
+/* Sequential images have no stored gap between the last lead-out and the next track. */
+static uint32_t last_closed_leadout(const media_status_t *m)
+{
+    if (!m->session_open) return m->data_lba;
+    return m->session_count > 1 ? m->session_starts[m->session_count - 1] : 0;
+}
+
 static int32_t read_toc(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
 {
     const media_status_t *m = media_get();
@@ -924,7 +931,7 @@ static int32_t read_toc(const uint8_t *cdb, uint8_t *buf, uint32_t cap)
         header[2] = 1;
         header[3] = closed;
         uint8_t ctrl = m->formatted ? 0x15 : 0x14;
-        uint32_t leadout = m->session_open ? m->session_starts[closed] : m->data_lba;
+        uint32_t leadout = last_closed_leadout(m);
         if (m->formatted) {
             leadout = m->nominal_lba ? m->nominal_lba : m->capacity_lba;
             if (leadout == 358400) leadout = format == 0 ? 359336 : 359848;
@@ -1032,27 +1039,41 @@ static uint32_t full_format_limit(const media_status_t *m)
     return blocks - blocks % 32;
 }
 
+static void put_capacity_descriptor(uint8_t *d, uint32_t blocks, uint8_t code, uint32_t parameter)
+{
+    util_put_be32(d, blocks);
+    d[4] = code;
+    util_put_be24(d + 5, parameter);
+}
+
 static int32_t read_format_capacities(uint8_t *buf)
 {
     const media_status_t *m = media_get();
-    if (require_media() < 0) return -1;
     uint32_t physical = m->nominal_lba ? m->nominal_lba : m->capacity_lba;
-    memset(buf, 0, 20);
-    buf[3] = 16; /* current capacity and Full Format (10h) */
-    uint8_t *d = buf + 4;
-    util_put_be32(d, m->formatted ? m->capacity_lba : physical);
-    d[4] = m->blank ? 0x01 : 0x02;
-    d[6] = (uint8_t)(SCSI_SECTOR_SIZE >> 8);
-    d[7] = (uint8_t)SCSI_SECTOR_SIZE;
-    if (m->kind != MEDIA_KIND_CDRW || !m->writable || m->write_protected) {
-        buf[3] = 8;
+    bool cdrw = m->present && m->kind == MEDIA_KIND_CDRW;
+    bool sequential = cdrw && !m->formatted;
+    uint32_t blocks = sequential ? last_closed_leadout(m) : m->capacity_lba;
+    uint8_t type = 2;
+    if (sequential && m->blank) {
+        /* Explorer recognizes a blank 700 MiB disc at its nominal capacity. */
+        type = 1;
+        blocks = physical;
+    } else if (!m->present || (sequential && !blocks)) {
+        /* MMC-5 table 462 also uses type 3 until the first session is closed. */
+        type = 3;
+        blocks = media_default_capacity_lba();
+    }
+    put_capacity_descriptor(buf + 4, blocks, type, SCSI_SECTOR_SIZE);
+    uint32_t packet_limit = full_format_limit(m);
+    if (!cdrw || !m->writable || m->write_protected || !packet_limit) {
+        util_put_be32(buf, 8);
         return 12;
     }
-    d += 8;
-    util_put_be32(d, full_format_limit(m));
-    d[4] = 0x40; /* type 10h, formatted capacity */
-    d[7] = 0x20;
-    return 20;
+    util_put_be32(buf, 24);
+    /* MMC-5 6.24.3.3 requires 00h before 10h to report whole-disc sequential capacity. */
+    put_capacity_descriptor(buf + 12, physical, 0x00, SCSI_SECTOR_SIZE);
+    put_capacity_descriptor(buf + 20, packet_limit, 0x10 << 2, 32);
+    return 28;
 }
 
 static int32_t request_sense(uint8_t *buf)
@@ -1103,7 +1124,7 @@ static int32_t format_unit(const uint8_t *cdb, const uint8_t *data, uint32_t len
         if ((cdb[1] & 7) != 1) return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
         if (!data || len != 12 || util_be16(data + 2) != 8)
             return fail(SENSE_ILLEGAL_REQUEST, 0x1A, 0);
-        /* Grow/Add Session must never erase an existing track. */
+        /* Only accept the 10h descriptor. The advertised 00h capacity is informational. */
         if ((data[8] >> 2) != 0x10 || data[9] || data[10] || data[11] != 32)
             return fail(SENSE_ILLEGAL_REQUEST, 0x26, 0);
         blocks = util_be32(data + 4);

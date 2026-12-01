@@ -286,20 +286,100 @@ static void test_event(void)
     assert(scsi_in_command(cdb, buf, sizeof(buf)) == 8 && buf[4] == 0);
 }
 
+static void check_format_capacity(uint8_t type, uint32_t current, uint32_t sequential, uint32_t packet)
+{
+    uint8_t cdb[16] = {0x23, [8] = 0xFF};
+    uint8_t full[32], buf[32];
+    int32_t len = scsi_in_command(cdb, full, sizeof(full));
+    assert(len == (packet ? 28 : 12) && util_be32(full) == (uint32_t)len - 4);
+    assert(util_be32(full + 4) == current);
+    assert(util_be32(full + 8) == (((uint32_t)type << 24) | 2048));
+    if (packet) {
+        assert(util_be32(full + 12) == sequential && util_be32(full + 16) == 2048); /* 00h */
+        assert(util_be32(full + 20) == packet && util_be32(full + 24) == 0x40000020); /* 10h */
+    }
+    /* Short Windows probes see the same header and prefix as the full response. */
+    for (int32_t n = 0; n <= len; ++n) {
+        cdb[8] = (uint8_t)n;
+        memset(buf, 0xAB, sizeof(buf));
+        assert(scsi_in_command(cdb, buf, sizeof(buf)) == n);
+        assert(memcmp(buf, full, n) == 0 && buf[n] == 0xAB);
+        cdb[8] = 0xFF;
+        memset(buf, 0xAB, sizeof(buf));
+        assert(scsi_in_command(cdb, buf, n) == n);
+        assert(memcmp(buf, full, n) == 0 && buf[n] == 0xAB);
+    }
+}
+
 static void test_format_capacity(void)
 {
     reset_media();
-    uint8_t cdb[16] = {0x23, 0, 0, 0, 0, 0, 0, 0, 12, 0};
-    uint8_t buf[20];
-    assert(scsi_in_command(cdb, buf, sizeof(buf)) == 12);
-    assert(util_be32(buf) == 16);
-    cdb[8] = sizeof(buf);
-    assert(scsi_in_command(cdb, buf, sizeof(buf)) == sizeof(buf));
-    assert(util_be32(buf + 4) == 358400);
-    assert(buf[8] == 1); /* blank media is reported unformatted */
-    assert(util_be32(buf + 12) == 295264);
-    assert(buf[16] == 0x40);
-    assert(((buf[9] << 16) | (buf[10] << 8) | buf[11]) == 0x800);
+    check_format_capacity(1, 358400, 358400, 295264); /* Explorer blank-disc capacity */
+    g_media.write_protected = true;
+    check_format_capacity(1, 358400, 0, 0);
+    g_media.present = false;
+    g_media.write_protected = false;
+    g_media.capacity_lba = g_media.nominal_lba = 4096; /* stale capacity of the ejected disc */
+    check_format_capacity(3, 358400, 0, 0);
+
+    reset_media();
+    g_media.nominal_lba = g_media.capacity_lba = 65;
+    check_format_capacity(1, 65, 65, 64); /* two full packets */
+    g_media.nominal_lba = g_media.capacity_lba = 31;
+    check_format_capacity(1, 31, 0, 0); /* too small for a packet format */
+
+    reset_media();
+    g_media.blank = false;
+    g_media.session_count = 1;
+    g_media.session_open = true;
+    check_format_capacity(3, 358400, 358400, 295264); /* reservation only */
+    g_media.data_lba = g_media.nwa = 726;
+    check_format_capacity(3, 358400, 358400, 295264); /* no lead-out yet */
+    g_media.session_open = false;
+    check_format_capacity(2, 726, 358400, 295264);
+    g_media.session_count = 2;
+    g_media.track_start = g_media.session_starts[1] = 726;
+    g_media.session_open = true;
+    g_media.data_lba = g_media.nwa = 1430;
+    check_format_capacity(2, 726, 358400, 295264);
+    g_media.session_open = false;
+    check_format_capacity(2, 1430, 358400, 295264);
+    g_media.complete = true;
+    check_format_capacity(2, 1430, 358400, 295264); /* finalized CD-RW can be reformatted */
+
+    uint8_t capacities[16] = {0x23, [8] = 28}, response[28];
+    uint8_t format[16] = {0x04, 0x11}, params[12] = {0, 2, 0, 8};
+    assert(scsi_in_command(capacities, response, sizeof(response)) == 28);
+    memcpy(params + 4, response + 12, 8); /* replay the advertised 00h */
+    assert(scsi_out_command(format, params, sizeof(params)) < 0);
+    assert(scsi_get_sense()->key == 5 && scsi_get_sense()->asc == 0x26 && !g_formatting);
+    memcpy(params + 4, response + 20, 8);
+    params[8] = 0; /* even with otherwise valid packet-format parameters */
+    assert(scsi_out_command(format, params, sizeof(params)) < 0);
+    assert(scsi_get_sense()->asc == 0x26 && !g_formatting && !g_media.formatted);
+
+    g_media.writable = false;
+    check_format_capacity(2, 1430, 0, 0);
+    g_media.writable = true;
+    g_media.write_protected = true;
+    check_format_capacity(2, 1430, 0, 0);
+    g_media.write_protected = false;
+    params[8] = 0x40;
+    util_put_be32(params + 4, 8192);
+    assert(scsi_out_command(format, params, sizeof(params)) == 0);
+    check_format_capacity(2, 8192, 358400, 295264);
+    g_media.write_protected = true;
+    check_format_capacity(2, 8192, 0, 0);
+
+    reset_media();
+    g_media.kind = MEDIA_KIND_ISO;
+    g_media.blank = false;
+    g_media.complete = true;
+    g_media.writable = false;
+    g_media.write_protected = true;
+    g_media.session_count = 1;
+    g_media.nominal_lba = g_media.capacity_lba = g_media.data_lba = 1430;
+    check_format_capacity(2, 1430, 0, 0);
 }
 
 /* Windows sizes its MMC cache at startup, then requests current features
@@ -409,9 +489,7 @@ static void test_format_to_packet_write(void)
     assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 1 && buf[4] == 2);
     assert(util_be16(buf + 6) == 1);
     assert(scsi_in_command(event, buf, sizeof(buf)) == 8 && buf[2] == 6 && buf[4] == 0);
-    uint8_t fmtcap[16] = {0x23, 0, 0, 0, 0, 0, 0, 0, 36};
-    assert(scsi_in_command(fmtcap, buf, sizeof(buf)) == 20 && buf[8] == 2);
-    assert(util_be32(buf + 4) == 295264);
+    check_format_capacity(2, 295264, 358400, 295264);
     uint8_t disc[16] = {0x51, 0, 0, 0, 0, 0, 0, 0, 36};
     assert(scsi_in_command(disc, buf, sizeof(buf)) == 34 && buf[2] == 0x1E);
     uint8_t structure[16] = {0xAD};
