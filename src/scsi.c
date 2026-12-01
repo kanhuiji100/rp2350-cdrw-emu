@@ -1176,11 +1176,9 @@ static int32_t format_unit(const uint8_t *cdb, const uint8_t *data, uint32_t len
     } else if (len != 0) {
         return fail(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD, 0);
     }
-    LOGF("SCSI: FORMAT UNIT len=%lu data=%02X %02X %02X %02X %02X %02X",
-         (unsigned long)len, data ? data[0] : 0, data ? data[1] : 0,
-         data ? data[2] : 0, data ? data[3] : 0, data ? data[4] : 0,
-         data ? data[5] : 0);
-    return start_operation(MEDIA_FORMATTING, blocks, data && (data[1] & 0x02));
+    bool immediate = len && (data[1] & 0x02);
+    LOGF("SCSI: FORMAT UNIT blocks=%lu immediate=%d", (unsigned long)blocks, immediate);
+    return start_operation(MEDIA_FORMATTING, blocks, immediate);
 }
 
 static bool matches_streaming_rate(const uint8_t *rate)
